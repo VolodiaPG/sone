@@ -1,4 +1,5 @@
 import { useState, useEffect, useCallback, useRef } from "react";
+import { useTranslation } from "react-i18next";
 import { useAtom, useAtomValue } from "jotai";
 import {
   themeAtom,
@@ -25,6 +26,7 @@ const SECTION_LABEL =
 type PickerTarget = "accent" | "bg";
 
 export default function ThemesTab() {
+  const { t } = useTranslation("settings");
   const [theme, setTheme] = useAtom(themeAtom);
   const [auto, setAuto] = useAtom(autoThemeAtom);
   const systemAppearance = useAtomValue(systemAppearanceAtom);
@@ -38,9 +40,9 @@ export default function ThemesTab() {
   // Theme the rest of this tab edits
   const edited = auto.enabled ? auto[editing] : theme;
   const setEdited = useCallback(
-    (t: Theme) => {
-      if (auto.enabled) setAuto((a) => ({ ...a, [editing]: t }));
-      else setTheme(t);
+    (next: Theme) => {
+      if (auto.enabled) setAuto((a) => ({ ...a, [editing]: next }));
+      else setTheme(next);
     },
     [auto.enabled, editing, setAuto, setTheme],
   );
@@ -159,17 +161,17 @@ export default function ThemesTab() {
     <div>
       {/* Appearance */}
       <section className="mb-[30px]">
-        <h3 className={SECTION_LABEL}>Appearance</h3>
+        <h3 className={SECTION_LABEL}>{t("themes.appearance")}</h3>
         <div className="rounded-[14px] bg-th-surface border border-th-border-subtle overflow-hidden">
           <SettingRow
-            title="Match system appearance"
-            subtitle="Use a light theme in light mode and a dark theme in dark mode."
+            title={t("themes.matchSystem")}
+            subtitle={t("themes.matchSystemHint")}
           >
             <button
               type="button"
               role="switch"
               aria-checked={auto.enabled}
-              aria-label="Match system appearance"
+              aria-label={t("themes.matchSystem")}
               onClick={toggleAuto}
               className="cursor-pointer"
             >
@@ -181,7 +183,7 @@ export default function ThemesTab() {
           <div
             className="mt-3 inline-flex rounded-[10px] bg-th-inset border border-th-border-subtle p-0.5"
             role="group"
-            aria-label="Theme to edit"
+            aria-label={t("themes.themeToEdit")}
           >
             {(["light", "dark"] as const).map((a) => {
               const selected = editing === a;
@@ -197,10 +199,10 @@ export default function ThemesTab() {
                       : "text-th-text-secondary hover:text-th-text-primary"
                   }`}
                 >
-                  {a === "light" ? "Light" : "Dark"}
+                  {t(`themes.${a}`)}
                   {systemAppearance === a && (
                     <span className="ml-1.5 text-[11px] font-normal opacity-70">
-                      (current)
+                      {t("themes.current")}
                     </span>
                   )}
                 </button>
@@ -212,7 +214,7 @@ export default function ThemesTab() {
 
       {/* Presets */}
       <section>
-        <h3 className={SECTION_LABEL}>Presets</h3>
+        <h3 className={SECTION_LABEL}>{t("themes.presets")}</h3>
         <div className="grid grid-cols-5 gap-2.5">
           {PRESET_THEMES.map((p) => {
             const active = activePreset === p.name;
@@ -269,11 +271,11 @@ export default function ThemesTab() {
 
       {/* Custom + picker + preview */}
       <section ref={sectionRef} className="relative mt-[30px]">
-        <h3 className={SECTION_LABEL}>Custom</h3>
+        <h3 className={SECTION_LABEL}>{t("themes.custom")}</h3>
 
         <div className="flex items-center gap-[11px]">
           <span className="text-[12.5px] text-th-text-secondary w-[92px] shrink-0">
-            Accent
+            {t("themes.accent")}
           </span>
           <button
             ref={accentSwatchRef}
@@ -281,7 +283,7 @@ export default function ThemesTab() {
             onClick={() => togglePicker("accent", accentSwatchRef.current)}
             className="w-[34px] h-[34px] rounded-[9px] border border-th-border-subtle cursor-pointer p-0 shrink-0"
             style={{ background: localAccent }}
-            aria-label="Pick accent color"
+            aria-label={t("themes.pickAccent")}
           />
           <input
             type="text"
@@ -304,7 +306,7 @@ export default function ThemesTab() {
 
         <div className="flex items-center gap-[11px] mt-[11px]">
           <span className="text-[12.5px] text-th-text-secondary w-[92px] shrink-0">
-            Background
+            {t("themes.background")}
           </span>
           <button
             ref={bgSwatchRef}
@@ -312,7 +314,7 @@ export default function ThemesTab() {
             onClick={() => togglePicker("bg", bgSwatchRef.current)}
             className="w-[34px] h-[34px] rounded-[9px] border border-th-border-subtle cursor-pointer p-0 shrink-0"
             style={{ background: localBg }}
-            aria-label="Pick background color"
+            aria-label={t("themes.pickBackground")}
           />
           <input
             type="text"
@@ -334,14 +336,14 @@ export default function ThemesTab() {
         </div>
 
         {/* Preview */}
-        <h3 className={`${SECTION_LABEL} mt-[30px]`}>Preview</h3>
+        <h3 className={`${SECTION_LABEL} mt-[30px]`}>{t("themes.preview")}</h3>
         <ThemeMiniPreview accent={localAccent} bg={localBg} />
 
         <button
           onClick={handleReset}
           className="mt-[18px] inline-flex items-center gap-2 px-4 py-2 text-[12.5px] font-semibold text-th-text-secondary border border-th-border-subtle rounded-[10px] hover:text-th-text-primary hover:border-th-text-faint transition-colors"
         >
-          <RotateCcw size={15} /> Reset to default
+          <RotateCcw size={15} /> {t("themes.reset")}
         </button>
 
         {/* Color-picker popover */}

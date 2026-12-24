@@ -37,7 +37,7 @@ rustPlatform.buildRustPackage (finalAttrs: {
     fetcherVersion = 4;
     # Update when pnpm-lock.yaml changes: set to lib.fakeHash, build, paste the
     # `got: sha256-...` value the build prints.
-    hash = "sha256-zaX+fsEWaNmgL2Ib3LG5+k2AYbJO/QexXnOtQeHaCDk=";
+    hash = "sha256-VgmYTz8dZp80D0YAgk+rrN9qHcj+fVeZl3uUVmWPvuY=";
   };
 
   nativeBuildInputs = [
@@ -67,7 +67,7 @@ rustPlatform.buildRustPackage (finalAttrs: {
   ];
 
   # The frontend is built by `cargo tauri build` via tauri.conf.json's
-  # beforeBuildCommand ("pnpm build"); cargo-tauri.hook then unpacks the
+  # beforeBuildCommand ("pnpm build:web"); cargo-tauri.hook then unpacks the
   # bundle (binary, desktop entry, icons, tidal:// scheme) into $out.
 
   meta = {

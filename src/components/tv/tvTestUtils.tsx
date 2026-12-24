@@ -29,7 +29,7 @@ import { TvNavContext, TvScreenContext, type TvNav } from "./TvNavContext";
 import TvMenuHost, { type TvMenuHostHandle } from "./TvMenuHost";
 import type { TvPromptRequest } from "./TvPrompt";
 import type { TvView } from "./tvItems";
-import { __resetPlaylistEditsForTests } from "./tvPlaylistEdits";
+import { __resetPlaylistEditsForTests } from "../../lib/playlistEdits";
 
 export type TvStore = ReturnType<typeof createStore>;
 
@@ -72,6 +72,10 @@ export function makeTvNav(over: Partial<TvNav> = {}): TvNav {
     openMenu: vi.fn(),
     trackMenu: vi.fn((t: Track, extra = []) => ({
       title: t.title,
+      items: extra,
+    })),
+    tracksMenu: vi.fn((ts: Track[], extra = []) => ({
+      title: `${ts.length} songs`,
       items: extra,
     })),
     mediaMenu: vi.fn(() => ({ title: "", items: [] })),
@@ -182,6 +186,15 @@ export function pressKey(
   return event;
 }
 
+/** Labels every control as another language would. */
+export function relabelControls(root: ParentNode = document): void {
+  for (const attr of ["title", "aria-label"]) {
+    root
+      .querySelectorAll(`[${attr}]`)
+      .forEach((el) => el.setAttribute(attr, `${el.getAttribute(attr)} (xx)`));
+  }
+}
+
 export function stubLayout(): () => void {
   const original = Element.prototype.getBoundingClientRect;
   Element.prototype.getBoundingClientRect = function (this: Element) {
@@ -219,6 +232,7 @@ export function mkTrack(id: number, over: Partial<Track> = {}): Track {
     album: { id: 200 + id, title: `Al${id}`, cover: "c" },
     duration: 180,
     streamReady: true,
+    itemUuid: `entry-${id}`,
     ...over,
   };
 }

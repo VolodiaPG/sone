@@ -19,14 +19,18 @@ import {
   startTransition,
 } from "react";
 import { useAtom, useAtomValue } from "jotai";
+import { useTranslation } from "react-i18next";
 import { trackSortPrefsAtom } from "../atoms/favorites";
 import { authTokensAtom, userNameAtom } from "../atoms/auth";
+import { updatedPlaylistsAtom } from "../atoms/playlists";
 import { usePlaySource } from "../hooks/usePlaySource";
 import { useFavorites } from "../hooks/useFavorites";
 import { usePlaylists } from "../hooks/usePlaylists";
+import { usePlaylistReorder } from "../hooks/usePlaylistReorder";
 import { usePlaylistRecommendations } from "../hooks/usePlaylistRecommendations";
 import { useRestoreLoader } from "../hooks/useRestoreLoader";
 import { useToast } from "../contexts/ToastContext";
+import i18n from "../i18n";
 import { getPlaylistTracksPage, getPlaylistDetails } from "../api/tidal";
 import { getApiStatus, safeErrorMessage } from "../lib/errorUtils";
 import {
@@ -38,7 +42,16 @@ import NotFoundPage from "./NotFoundPage";
 import { getTidalImageUrl, type Track, type MediaItemType } from "../types";
 import TidalImage from "./TidalImage";
 import CoverBanner from "./CoverBanner";
-import TrackList from "./TrackList";
+import TrackList, { type SelectAllTotal } from "./TrackList";
+import {
+  TrackSelectionProvider,
+  type SelectionScopeOptions,
+} from "../contexts/TrackSelectionContext";
+import {
+  playlistRevision,
+  playlistSettled,
+  usePlaylistRevision,
+} from "../lib/playlistEdits";
 import MediaContextMenu from "./MediaContextMenu";
 import DebouncedFilterInput from "./DebouncedFilterInput";
 import PageContainer from "./PageContainer";
@@ -70,6 +83,7 @@ export default function PlaylistView({
   playlistInfo,
   onBack,
 }: PlaylistViewProps) {
+  const { t } = useTranslation(["library", "common"]);
   const [trackSortPrefs, setTrackSortPrefs] = useAtom(trackSortPrefsAtom);
   const userName = useAtomValue(userNameAtom);
   const userId = useAtomValue(authTokensAtom)?.user_id;
@@ -97,16 +111,33 @@ export default function PlaylistView({
   const [sortLoading, setSortLoading] = useState(false);
   const generationRef = useRef(0);
   const prevPlaylistIdRef = useRef(playlistId);
+  // Bumped to load the first page again quietly (after an undo, or a write
+  // to the playlist made elsewhere).
+  const [reloadTick, setReloadTick] = useState(0);
+  const prevReloadTickRef = useRef(reloadTick);
+  const reload = useCallback(() => setReloadTick((t) => t + 1), []);
+  // The playlist revision (playlistEdits) the rows match: the one they were
+  // loaded at plus this page's own removals.
+  const rowsRevisionRef = useRef({ id: "", revision: 0 });
+  // The rows loading: pages further down wait for them.
+  const firstPageRef = useRef<Promise<void> | null>(null);
+  // A quiet reload failed: the rows on screen are out of date.
+  const rowsStaleRef = useRef(false);
 
-  // Fetch playlist metadata when the navigation hint doesn't already tell us
-  // whether this is the user's own playlist (e.g. deep link, or "Playing from"
-  // which omits isUserPlaylist). Deriving ownership here — creator vs. current
-  // user, the same rule the sidebar uses — keeps the header correct on every
-  // entry path, not just the sidebar.
+  // One details request for everything the header adds. The name, picture and
+  // ownership come from it only when the navigation hint doesn't say whether
+  // this is the user's own playlist (e.g. deep link, or "Playing from" which
+  // omits isUserPlaylist). Deriving ownership here — creator vs. current user,
+  // the same rule the sidebar uses — keeps the header correct on every entry
+  // path, not just the sidebar.
   useEffect(() => {
-    if (playlistInfo?.isUserPlaylist !== undefined) return;
+    let cancelled = false;
     getPlaylistDetails(playlistId)
       .then((p) => {
+        if (cancelled) return;
+        if (typeof p.duration === "number") setMetaDuration(p.duration);
+        if (p.accessType) setResolvedAccessType(p.accessType);
+        if (playlistInfo?.isUserPlaylist !== undefined) return;
         setFetchedInfo({
           title: p.title,
           image: p.squareImage || p.image,
@@ -116,55 +147,45 @@ export default function PlaylistView({
           numberOfVideos: p.numberOfVideos,
           isUserPlaylist: userId != null ? p.creator?.id === userId : undefined,
         });
-        setResolvedAccessType(p.accessType);
-      })
-      .catch(() => {});
-  }, [playlistId, playlistInfo, userId]);
-
-  // Resolve accessType for playlists not in the root userPlaylists atom (e.g. in folders)
-  useEffect(() => {
-    if (resolvedAccessType) return;
-    if (userPlaylists.find((p) => p.uuid === playlistId)?.accessType) return;
-    getPlaylistDetails(playlistId)
-      .then((p) => {
-        if (p.accessType) setResolvedAccessType(p.accessType);
-      })
-      .catch(() => {});
-  }, [playlistId]);
-
-  useEffect(() => {
-    let cancelled = false;
-    setMetaDuration(undefined);
-    getPlaylistDetails(playlistId)
-      .then((p) => {
-        if (!cancelled && typeof p.duration === "number") {
-          setMetaDuration(p.duration);
-        }
       })
       .catch(() => {});
     return () => {
       cancelled = true;
     };
-  }, [playlistId]);
+  }, [playlistId, playlistInfo, userId]);
 
   // fetchedInfo takes priority when set (e.g. after editing), otherwise use navigation prop
-  const effectiveInfo = fetchedInfo
+  const baseInfo = fetchedInfo
     ? { ...playlistInfo, ...fetchedInfo }
     : playlistInfo;
+  const editedCover = useAtomValue(updatedPlaylistsAtom).get(playlistId)?.image;
+  const effectiveInfo =
+    baseInfo && editedCover ? { ...baseInfo, image: editedCover } : baseInfo;
 
+  // Advance by the window requested, not by the items received: a page can come
+  // back shorter than its window while still counting toward the offset and the
+  // total, and an empty one would then be re-requested forever (see the comment
+  // on FavoritesView's offsetRef).
   const offsetRef = useRef(0);
   const hasMoreRef = useRef(true);
+  const [hasMore, setHasMore] = useState(false);
   const bgFetchingRef = useRef(false);
+  const loadMoreRef = useRef<Promise<void> | null>(null);
   const rawTracksRef = useRef<Track[]>([]);
 
-  const RECOMMENDED_TRACKS_LABEL = "Recommended Tracks";
+  // Suggestions show below a complete list, so they are requested then, and
+  // kept while it reloads.
+  const [wantsRecs, setWantsRecs] = useState(false);
+  if (!wantsRecs && !loading && !hasMore && allTracks.length > 0) {
+    setWantsRecs(true);
+  }
   const {
     visible: visibleRecs,
     loading: loadingRecs,
     refresh: handleRefreshRecs,
     removeLocal: removeRec,
     restore: restoreRec,
-  } = usePlaylistRecommendations(playlistId);
+  } = usePlaylistRecommendations(wantsRecs ? playlistId : "");
   const { userPlaylists, addTrackToPlaylist, updatePlaylist } = usePlaylists();
   const { showToast } = useToast();
 
@@ -174,10 +195,13 @@ export default function PlaylistView({
       removeRec(track.id);
       try {
         await addTrackToPlaylist(playlistId, track.id);
-        showToast(`Added "${track.title}" to playlist`, "success");
+        showToast(
+          i18n.t("library:playlist.trackAdded", { title: track.title }),
+          "success",
+        );
       } catch {
         restoreRec(track);
-        showToast("Failed to add track", "error");
+        showToast(i18n.t("common:addTracksFailed", { count: 1 }), "error");
       }
     },
     [playlistId, addTrackToPlaylist, showToast, removeRec, restoreRec],
@@ -190,6 +214,8 @@ export default function PlaylistView({
 
     const isNewPlaylist = prevPlaylistIdRef.current !== playlistId;
     prevPlaylistIdRef.current = playlistId;
+    const isReload = !isNewPlaylist && prevReloadTickRef.current !== reloadTick;
+    prevReloadTickRef.current = reloadTick;
 
     if (isNewPlaylist) {
       // Full page skeleton for playlist navigation
@@ -205,39 +231,81 @@ export default function PlaylistView({
       if (sortDirection !== newDir) setSortDirection(newDir);
       // If sort state changed, skip this fetch — the state update will trigger a new effect run
       if (sortColumn !== newCol || sortDirection !== newDir) return;
-    } else {
+    } else if (!isReload) {
       // Track-list skeleton for sort change
       setSortLoading(true);
     }
 
-    offsetRef.current = 0;
-    rawTracksRef.current = [];
-    hasMoreRef.current = true;
+    // A quiet reload keeps the rows on screen until the new ones arrive, and
+    // loads as many as were loaded (all of them once the list was complete),
+    // so the list and its scroll position stay where they were.
+    const keepRows = !isReload
+      ? PLAYLIST_PAGE_SIZE
+      : hasMoreRef.current
+        ? Math.max(PLAYLIST_PAGE_SIZE, offsetRef.current)
+        : Infinity;
+    if (!isReload) {
+      offsetRef.current = 0;
+      rawTracksRef.current = [];
+      hasMoreRef.current = true;
+    }
+
+    const pageAt = (offset: number) =>
+      getPlaylistTracksPage(
+        playlistId,
+        offset,
+        PLAYLIST_PAGE_SIZE,
+        sortColumn ?? undefined,
+        sortDirection ?? undefined,
+      );
 
     const loadFirstPage = async () => {
       try {
-        const firstPage = await getPlaylistTracksPage(
-          playlistId,
-          0,
-          PLAYLIST_PAGE_SIZE,
-          sortColumn ?? undefined,
-          sortDirection ?? undefined,
-        );
-        if (generationRef.current !== gen) return;
+        let pages: Awaited<ReturnType<typeof pageAt>>[];
+        let revision: number;
+        do {
+          // Writes still on their way (an undo, say) land first; one made
+          // while the rows load (a removal) makes them load again.
+          await playlistSettled(playlistId);
+          if (generationRef.current !== gen) return;
+          revision = playlistRevision(playlistId);
+          rowsRevisionRef.current = { id: playlistId, revision };
+          const first = await pageAt(0);
+          const more = [];
+          const upTo = Math.min(keepRows, first.totalNumberOfItems);
+          for (
+            let at = PLAYLIST_PAGE_SIZE;
+            at < upTo;
+            at += PLAYLIST_PAGE_SIZE
+          ) {
+            more.push(pageAt(at));
+          }
+          pages = [first, ...(await Promise.all(more))];
+          if (generationRef.current !== gen) return;
+        } while (playlistRevision(playlistId) !== revision);
 
-        setAllTracks(firstPage.items);
-        setTotalTracks(firstPage.totalNumberOfItems);
-        offsetRef.current = firstPage.items.length;
-        rawTracksRef.current = firstPage.items;
-        hasMoreRef.current =
-          firstPage.items.length < firstPage.totalNumberOfItems;
+        const items = pages.flatMap((p) => p.items);
+        const total = pages[0].totalNumberOfItems;
+        setAllTracks(items);
+        setTotalTracks(total);
+        offsetRef.current = PLAYLIST_PAGE_SIZE * pages.length;
+        rawTracksRef.current = items;
+        hasMoreRef.current = offsetRef.current < total;
+        setHasMore(hasMoreRef.current);
+        rowsStaleRef.current = false;
       } catch (err: any) {
         if (generationRef.current !== gen) return;
         console.error("Failed to load playlist:", err);
         if (getApiStatus(err) === 404) {
           setNotFound(true);
+        } else if (isReload) {
+          // Keep the rows up; the next change or edit loads them again.
+          rowsStaleRef.current = true;
+          showToast(i18n.t("library:playlist.refreshFailed"), "error");
         } else {
-          setError(safeErrorMessage(err, "Failed to load playlist"));
+          setError(
+            safeErrorMessage(err, i18n.t("library:playlist.loadFailedDetail")),
+          );
         }
       } finally {
         if (generationRef.current !== gen) return;
@@ -246,78 +314,155 @@ export default function PlaylistView({
       }
     };
 
-    loadFirstPage();
-  }, [playlistId, sortColumn, sortDirection]);
+    firstPageRef.current = loadFirstPage();
+  }, [playlistId, sortColumn, sortDirection, reloadTick]);
 
-  // Fetch all remaining pages in the background
+  const revision = usePlaylistRevision(playlistId);
+  useEffect(() => {
+    const rows = rowsRevisionRef.current;
+    if (
+      rows.id === playlistId &&
+      (rows.revision !== revision || rowsStaleRef.current)
+    ) {
+      reload();
+    }
+  }, [playlistId, revision, reload]);
+  // After an undo: unless a reload already caught up with it.
+  const reloadIfChanged = useCallback(() => {
+    if (
+      rowsStaleRef.current ||
+      rowsRevisionRef.current.revision !== playlistRevision(playlistId)
+    ) {
+      reload();
+    }
+  }, [playlistId, reload]);
+
+  // Fetch all remaining pages in the background; a call while it runs
+  // waits for it.
+  const bgFetchRef = useRef<Promise<void> | null>(null);
   const fetchRemaining = useCallback(async () => {
-    if (bgFetchingRef.current || !hasMoreRef.current) return;
+    if (bgFetchingRef.current) return bgFetchRef.current ?? undefined;
+    if (!hasMoreRef.current) return;
     const gen = generationRef.current;
 
     bgFetchingRef.current = true;
+    let done!: () => void;
+    bgFetchRef.current = new Promise<void>((resolve) => (done = resolve));
     try {
+      await firstPageRef.current;
+      // A load-more already on its way would request the same window.
+      if (loadMoreRef.current) await loadMoreRef.current;
       while (hasMoreRef.current && generationRef.current === gen) {
+        // A removal still on its way would shift the window.
+        await playlistSettled(playlistId);
+        if (generationRef.current !== gen) return;
+        const at = offsetRef.current;
         const page = await getPlaylistTracksPage(
           playlistId,
-          offsetRef.current,
+          at,
           PLAYLIST_PAGE_SIZE,
           sortColumn ?? undefined,
           sortDirection ?? undefined,
         );
         if (generationRef.current !== gen) return;
+        // A load-more landed the same page meanwhile. Entries are never
+        // deduplicated by track: a playlist can hold the same song twice.
+        if (offsetRef.current !== at) continue;
 
         const newItems = page.items;
-        startTransition(() => {
-          setAllTracks((prev) => {
-            const seen = new Set(prev.map((t) => t.id));
-            return [...prev, ...newItems.filter((t) => !seen.has(t.id))];
-          });
-          setTotalTracks(page.totalNumberOfItems);
-        });
-        offsetRef.current += newItems.length;
+        offsetRef.current += PLAYLIST_PAGE_SIZE;
         rawTracksRef.current = [...rawTracksRef.current, ...newItems];
         hasMoreRef.current = offsetRef.current < page.totalNumberOfItems;
+        const more = hasMoreRef.current;
+        startTransition(() => {
+          setAllTracks((prev) => [...prev, ...newItems]);
+          setTotalTracks(page.totalNumberOfItems);
+          setHasMore(more);
+        });
       }
     } catch (err) {
       console.error("Failed to background-fetch playlist tracks:", err);
     } finally {
-      bgFetchingRef.current = false;
+      // After a re-sort or a new playlist the flag belongs to the new run.
+      if (generationRef.current === gen) bgFetchingRef.current = false;
+      done();
     }
   }, [playlistId, sortColumn, sortDirection]);
 
   // Manual load-more for infinite scroll
   const loadMore = useCallback(async () => {
-    if (loadingMore || !hasMoreRef.current || bgFetchingRef.current) return;
+    if (loadMoreRef.current || !hasMoreRef.current || bgFetchingRef.current)
+      return;
     const gen = generationRef.current;
-
+    let done!: () => void;
+    const run = new Promise<void>((resolve) => (done = resolve));
+    loadMoreRef.current = run;
     setLoadingMore(true);
     try {
+      // Page from where the rows (reloading) and removals (on their way)
+      // leave the list.
+      await firstPageRef.current;
+      await playlistSettled(playlistId);
+      if (generationRef.current !== gen || !hasMoreRef.current) return;
+      const at = offsetRef.current;
       const page = await getPlaylistTracksPage(
         playlistId,
-        offsetRef.current,
+        at,
         PLAYLIST_PAGE_SIZE,
         sortColumn ?? undefined,
         sortDirection ?? undefined,
       );
-      if (generationRef.current !== gen) return;
+      if (generationRef.current !== gen || offsetRef.current !== at) return;
 
-      setAllTracks((prev) => {
-        const seen = new Set(prev.map((t) => t.id));
-        return [...prev, ...page.items.filter((t) => !seen.has(t.id))];
-      });
+      setAllTracks((prev) => [...prev, ...page.items]);
       setTotalTracks(page.totalNumberOfItems);
-      offsetRef.current += page.items.length;
+      offsetRef.current += PLAYLIST_PAGE_SIZE;
       rawTracksRef.current = [...rawTracksRef.current, ...page.items];
       hasMoreRef.current = offsetRef.current < page.totalNumberOfItems;
+      setHasMore(hasMoreRef.current);
     } catch (err) {
       console.error("Failed to load more playlist tracks:", err);
     } finally {
+      if (loadMoreRef.current === run) loadMoreRef.current = null;
+      done();
       setLoadingMore(false);
     }
-  }, [loadingMore, playlistId, sortColumn, sortDirection]);
+  }, [playlistId, sortColumn, sortDirection]);
 
   const tracks = allTracks;
-  const hasMore = allTracks.length < totalTracks;
+
+  /** Every entry, for "Select all": rejects when the rest didn't load. */
+  const loadAll = useCallback(async () => {
+    const gen = generationRef.current;
+    await fetchRemaining();
+    if (generationRef.current !== gen || hasMoreRef.current) {
+      throw new Error("The rest of the playlist didn't load");
+    }
+    return rawTracksRef.current;
+  }, [fetchRemaining]);
+
+  // Drops entries removed here, matched by entry id as well as by object.
+  const dropEntries = useCallback(
+    (gone: Track[]) => {
+      const objects = new Set(gone);
+      const ids = new Set(gone.map((t) => t.itemUuid).filter(Boolean));
+      const isGone = (t: Track) =>
+        objects.has(t) || (!!t.itemUuid && ids.has(t.itemUuid));
+      // Only entries with an id are sent, each such removal one write.
+      if (gone.every((t) => t.itemUuid)) {
+        rowsRevisionRef.current = {
+          id: playlistId,
+          revision: playlistRevision(playlistId) + 1,
+        };
+      }
+      setAllTracks((prev) => prev.filter((t) => !isGone(t)));
+      setTotalTracks((n) => Math.max(0, n - gone.length));
+      const before = rawTracksRef.current.length;
+      rawTracksRef.current = rawTracksRef.current.filter((t) => !isGone(t));
+      offsetRef.current -= before - rawTracksRef.current.length;
+    },
+    [playlistId],
+  );
 
   // Lets an in-flight scroll restore pull the pages it needs directly, rather
   // than the viewport tripping the pagination sentinel page by page.
@@ -371,12 +516,13 @@ export default function PlaylistView({
 
   const playSource = usePlaySource();
 
+  const storedName = effectiveInfo?.title || "Playlist";
   const playlistPlayable = useCallback(
     (): PlayableSource => ({
       meta: {
         type: "playlist",
         id: playlistId,
-        name: effectiveInfo?.title || "Playlist",
+        name: storedName,
         image: effectiveInfo?.image,
       },
       loaded: rawTracksRef.current,
@@ -388,13 +534,7 @@ export default function PlaylistView({
         sortDirection ?? undefined,
       ),
     }),
-    [
-      playlistId,
-      effectiveInfo?.title,
-      effectiveInfo?.image,
-      sortColumn,
-      sortDirection,
-    ],
+    [playlistId, storedName, effectiveInfo?.image, sortColumn, sortDirection],
   );
 
   const handlePlayTrack = useCallback(
@@ -411,7 +551,7 @@ export default function PlaylistView({
           meta: {
             type: "playlist-recs",
             id: playlistId,
-            name: `${effectiveInfo?.title || "Playlist"}: Recommended`,
+            name: `${storedName}: Recommended`,
             image: effectiveInfo?.image,
           },
           loaded: visibleRecs,
@@ -419,13 +559,7 @@ export default function PlaylistView({
         { startAt: track },
       );
     },
-    [
-      playSource,
-      visibleRecs,
-      playlistId,
-      effectiveInfo?.title,
-      effectiveInfo?.image,
-    ],
+    [playSource, visibleRecs, playlistId, storedName, effectiveInfo?.image],
   );
 
   const handlePlayAll = () => {
@@ -462,14 +596,14 @@ export default function PlaylistView({
     try {
       await updatePlaylist(
         playlistId,
-        displayTitle,
+        storedName,
         effectiveInfo?.description || "",
         newAccessType,
       );
       showToast(
         newAccessType === "PUBLIC"
-          ? "Playlist is now public"
-          : "Playlist is now private",
+          ? t("playlist.nowPublic")
+          : t("playlist.nowPrivate"),
       );
     } catch {
       setResolvedAccessType(prevAccessType);
@@ -485,13 +619,14 @@ export default function PlaylistView({
   const [showDescriptionModal, setShowDescriptionModal] = useState(false);
   const [showEditModal, setShowEditModal] = useState(false);
 
-  const displayTitle = effectiveInfo?.title || "Playlist";
+  const playlistTitle = effectiveInfo?.title || undefined;
+  const displayTitle = playlistTitle ?? t("common:media.playlist");
   const displayDescription = effectiveInfo?.description;
   // Show "You" for user's own playlists, actual creator name for public ones
   const displayCreator = effectiveInfo?.isUserPlaylist
     ? userName && userName !== "TIDAL User"
       ? userName
-      : "You"
+      : t("common:you")
     : effectiveInfo?.creatorName || undefined;
   // totalTracks is the total item count from /items (tracks + videos); subtract
   // videos so the "Tracks" figure counts audio only.
@@ -507,7 +642,7 @@ export default function PlaylistView({
   const playlistMediaItem: MediaItemType = {
     type: "playlist",
     uuid: playlistId,
-    title: displayTitle,
+    title: storedName,
     image: effectiveInfo?.image,
     creatorName: effectiveInfo?.creatorName,
   };
@@ -515,11 +650,59 @@ export default function PlaylistView({
   const handleShare = async () => {
     try {
       await navigator.clipboard.writeText(getShareUrl(playlistMediaItem));
-      showToast("Copied share link to clipboard");
+      showToast(t("common:shareLinkCopied"));
     } catch {
-      showToast("Failed to copy link", "error");
+      showToast(t("common:shareLinkFailed"), "error");
     }
   };
+
+  const isUserPlaylist = effectiveInfo?.isUserPlaylist;
+  const reorder = usePlaylistReorder({
+    playlistId,
+    isUserPlaylist,
+    sortColumn,
+    isFiltering,
+    hasMore,
+    rowsRef: rawTracksRef,
+    setRows: setAllTracks,
+    rowsRevisionRef,
+    loadAll,
+    reload,
+  });
+  const selectionOptions = useMemo<SelectionScopeOptions>(
+    () => ({
+      playlistId,
+      playlistName: playlistTitle,
+      isUserPlaylist,
+      onRemoved: dropEntries,
+      onRestored: reloadIfChanged,
+      reorder,
+    }),
+    [
+      playlistId,
+      playlistTitle,
+      isUserPlaylist,
+      dropEntries,
+      reloadIfChanged,
+      reorder,
+    ],
+  );
+
+  // Once every row is loaded, a selected entry missing from them was
+  // removed (here or elsewhere) and leaves the selection.
+  const inPlaylist = useMemo(() => {
+    if (hasMore) return undefined;
+    const ids = new Set(allTracks.map((t) => t.itemUuid));
+    return (t: Track) => !t.itemUuid || ids.has(t.itemUuid);
+  }, [allTracks, hasMore]);
+
+  const selectAllTotal = useMemo<SelectAllTotal | undefined>(
+    () =>
+      hasMore
+        ? { total: totalTracks, label: playlistTitle, loadAll }
+        : undefined,
+    [hasMore, totalTracks, playlistTitle, loadAll],
+  );
 
   if (loading) {
     return <DetailPageSkeleton type="playlist" />;
@@ -535,14 +718,14 @@ export default function PlaylistView({
         <div className="flex flex-col items-center gap-4 text-center px-8">
           <Music size={48} className="text-th-text-disabled" />
           <p className="text-th-text-primary font-semibold text-lg">
-            Couldn't load playlist
+            {t("playlist.loadFailed")}
           </p>
           <p className="text-th-text-muted text-sm max-w-md">{error}</p>
           <button
             onClick={onBack}
             className="mt-2 px-6 py-2 bg-th-text-primary text-th-base rounded-full text-sm font-bold hover:scale-105 transition-transform"
           >
-            Go back
+            {t("common:goBack")}
           </button>
         </div>
       </div>
@@ -571,9 +754,9 @@ export default function PlaylistView({
             </div>
             <div className="flex flex-col gap-2 pb-1 min-w-0">
               <span className="text-[12px] font-bold text-th-text-secondary uppercase tracking-widest">
-                Playlist
+                {t("common:media.playlist")}
               </span>
-              <h1 className="text-[42px] font-extrabold text-th-text-primary leading-tight tracking-tight line-clamp-2">
+              <h1 className="text-[42px] font-extrabold text-th-text-primary leading-tight tracking-tight line-clamp-2 wrap-break-word">
                 {displayTitle}
               </h1>
               {displayCreator && (
@@ -591,7 +774,7 @@ export default function PlaylistView({
                       onClick={() => setShowDescriptionModal(true)}
                       className="text-[13px] text-th-text-primary font-semibold hover:underline mt-1"
                     >
-                      Read more
+                      {t("common:readMore")}
                     </button>
                   )}
                 </div>
@@ -601,7 +784,7 @@ export default function PlaylistView({
                   {playlistCountLabel(
                     displayTrackCount,
                     effectiveInfo?.numberOfVideos,
-                  ).toUpperCase()}
+                  )}
                 </span>
                 {metaDuration != null && metaDuration > 0 && (
                   <span> ({formatTotalDuration(metaDuration)})</span>
@@ -624,7 +807,7 @@ export default function PlaylistView({
                 className="flex items-center gap-2 px-6 py-2.5 bg-th-button/40 text-th-text-primary font-bold text-sm rounded-full hover:bg-th-button/60 hover:scale-[1.03] transition-[transform,filter,background-color] duration-150"
               >
                 <Shuffle size={18} />
-                Shuffle
+                {t("common:shufflePlay")}
               </button>
             </div>
             {/* Right — labelled action buttons */}
@@ -639,13 +822,13 @@ export default function PlaylistView({
                   }`}
                   title={
                     playlistFavorited
-                      ? "Remove from favorites"
-                      : "Add to favorites"
+                      ? t("common:removeFromFavorites")
+                      : t("common:addToFavorites")
                   }
                   aria-label={
                     playlistFavorited
-                      ? "Unfavorite playlist"
-                      : "Favorite playlist"
+                      ? t("playlist.unfavorite")
+                      : t("playlist.favorite")
                   }
                 >
                   <Heart
@@ -654,7 +837,7 @@ export default function PlaylistView({
                     strokeWidth={playlistFavorited ? 0 : 2}
                   />
                   <span className="text-[11px] font-medium">
-                    {playlistFavorited ? "Added" : "Add"}
+                    {playlistFavorited ? t("playlist.added") : t("action.add")}
                   </span>
                 </button>
               )}
@@ -664,11 +847,13 @@ export default function PlaylistView({
                   <button
                     onClick={() => setShowEditModal(true)}
                     className="flex flex-col items-center gap-1.5 text-th-text-muted hover:text-th-text-primary transition-colors"
-                    title="Edit playlist"
-                    aria-label="Edit playlist"
+                    title={t("common:editPlaylist")}
+                    aria-label={t("common:editPlaylist")}
                   >
                     <Pencil size={22} />
-                    <span className="text-[11px] font-medium">Edit</span>
+                    <span className="text-[11px] font-medium">
+                      {t("action.edit")}
+                    </span>
                   </button>
                   <button
                     onClick={handleToggleAccess}
@@ -677,16 +862,20 @@ export default function PlaylistView({
                         ? "text-th-accent hover:brightness-110"
                         : "text-th-text-muted hover:text-th-text-primary"
                     }`}
-                    title={isPublic ? "Make private" : "Make public"}
+                    title={
+                      isPublic
+                        ? t("playlist.makePrivate")
+                        : t("playlist.makePublic")
+                    }
                     aria-label={
                       isPublic
-                        ? "Make playlist private"
-                        : "Make playlist public"
+                        ? t("playlist.makePlaylistPrivate")
+                        : t("playlist.makePlaylistPublic")
                     }
                   >
                     {isPublic ? <Unlock size={22} /> : <Lock size={22} />}
                     <span className="text-[11px] font-medium">
-                      {isPublic ? "Public" : "Private"}
+                      {isPublic ? t("playlist.public") : t("playlist.private")}
                     </span>
                   </button>
                 </>
@@ -695,11 +884,13 @@ export default function PlaylistView({
               <button
                 onClick={handleShare}
                 className="flex flex-col items-center gap-1.5 text-th-text-muted hover:text-th-text-primary transition-colors"
-                title="Copy share link"
-                aria-label="Share playlist"
+                title={t("action.copyShareLink")}
+                aria-label={t("playlist.share")}
               >
                 <Share size={22} />
-                <span className="text-[11px] font-medium">Share</span>
+                <span className="text-[11px] font-medium">
+                  {t("common:share")}
+                </span>
               </button>
 
               <button
@@ -708,11 +899,13 @@ export default function PlaylistView({
                   setContextMenu({ x: e.clientX, y: e.clientY });
                 }}
                 className="flex flex-col items-center gap-1.5 text-th-text-muted hover:text-th-text-primary transition-colors"
-                title="More options"
-                aria-label="More options"
+                title={t("common:moreOptions")}
+                aria-label={t("common:moreOptions")}
               >
                 <MoreHorizontal size={22} />
-                <span className="text-[11px] font-medium">More</span>
+                <span className="text-[11px] font-medium">
+                  {t("action.more")}
+                </span>
               </button>
 
               {contextMenu && (
@@ -731,53 +924,53 @@ export default function PlaylistView({
         {/* Search / Filter bar */}
         <div className="px-8 pb-4">
           <DebouncedFilterInput
-            placeholder="Filter playlist on title, artist or album"
+            placeholder={t("playlist.filter")}
             onChange={setSearchQuery}
             onFocus={handleSearchFocus}
           />
         </div>
 
         <div className="px-8 pb-8">
-          <TrackList
-            tracks={filteredTracks}
-            onPlay={handlePlayTrack}
-            onLoadMore={isFiltering ? undefined : loadMore}
-            hasMore={isFiltering ? false : hasMore}
-            loadingMore={isFiltering ? false : loadingMore}
-            trackDisplayNumbers={displayNumbers}
-            showDateAdded={!!effectiveInfo?.isUserPlaylist}
-            showArtist={true}
-            showAlbum={true}
-            showCover={true}
-            context="playlist"
-            playlistId={playlistId}
-            isUserPlaylist={effectiveInfo?.isUserPlaylist}
-            sortable
-            sortColumn={sortColumn}
-            sortDirection={sortDirection}
-            onSort={handleSort}
-            sortLoading={sortLoading}
-            onTrackRemoved={(index) => {
-              const removed = filteredTracks[index];
-              setAllTracks((prev) => prev.filter((_, i) => i !== index));
-              if (!removed) return;
-              const rawIdx = rawTracksRef.current.findIndex(
-                (t) => t.id === removed.id,
-              );
-              if (rawIdx === -1) return;
-              rawTracksRef.current = rawTracksRef.current.filter(
-                (_, i) => i !== rawIdx,
-              );
-              offsetRef.current -= 1;
-            }}
-            virtualize
-          />
+          <TrackSelectionProvider
+            scopeId={`playlist:${playlistId}`}
+            options={selectionOptions}
+          >
+            <TrackList
+              tracks={filteredTracks}
+              onPlay={handlePlayTrack}
+              onLoadMore={isFiltering ? undefined : loadMore}
+              hasMore={isFiltering ? false : hasMore}
+              loadingMore={isFiltering ? false : loadingMore}
+              trackDisplayNumbers={displayNumbers}
+              showDateAdded={!!effectiveInfo?.isUserPlaylist}
+              showArtist={true}
+              showAlbum={true}
+              showCover={true}
+              context="playlist"
+              playlistId={playlistId}
+              isUserPlaylist={effectiveInfo?.isUserPlaylist}
+              sortable
+              sortColumn={sortColumn}
+              sortDirection={sortDirection}
+              onSort={handleSort}
+              sortLoading={sortLoading}
+              onTrackRemoved={(index) => {
+                const removed = filteredTracks[index];
+                if (removed) dropEntries([removed]);
+              }}
+              virtualize
+              selectAllTotal={isFiltering ? undefined : selectAllTotal}
+              filtered={isFiltering}
+              inCollection={inPlaylist}
+              reorder={reorder}
+            />
+          </TrackSelectionProvider>
 
           {/* Recommended Tracks */}
           {tracks.length > 0 && !hasMore && visibleRecs.length > 0 && (
             <div className="mt-10">
               <h2 className="text-[18px] font-bold text-th-text-primary mb-4">
-                {RECOMMENDED_TRACKS_LABEL}
+                {t("playlist.recommended")}
               </h2>
               <TrackList
                 tracks={visibleRecs}
@@ -798,7 +991,7 @@ export default function PlaylistView({
                     size={16}
                     className={loadingRecs ? "animate-spin" : ""}
                   />
-                  Refresh
+                  {t("common:refresh")}
                 </button>
               </div>
             </div>
@@ -808,10 +1001,10 @@ export default function PlaylistView({
             <div className="py-16 text-center">
               <Music size={48} className="text-th-text-disabled mx-auto mb-4" />
               <p className="text-th-text-primary font-semibold text-lg mb-2">
-                This playlist is empty
+                {t("playlist.empty")}
               </p>
               <p className="text-th-text-muted text-sm">
-                Add tracks in TIDAL to see them here.
+                {t("playlist.emptyHint")}
               </p>
             </div>
           )}
@@ -849,7 +1042,9 @@ export default function PlaylistView({
                 <h3 className="text-[15px] font-bold text-th-text-primary leading-tight truncate">
                   {displayTitle}
                 </h3>
-                <p className="text-[13px] text-th-text-muted">Description</p>
+                <p className="text-[13px] text-th-text-muted">
+                  {t("playlist.description")}
+                </p>
               </div>
               <button
                 onClick={() => setShowDescriptionModal(false)}
@@ -881,18 +1076,18 @@ export default function PlaylistView({
         <EditPlaylistModal
           playlist={{
             uuid: playlistId,
-            title: displayTitle,
+            title: storedName,
             description: effectiveInfo.description,
+            image: effectiveInfo.image,
             accessType:
               resolvedAccessType ??
               userPlaylists.find((p) => p.uuid === playlistId)?.accessType,
           }}
           onClose={() => setShowEditModal(false)}
           onUpdated={(updated) => {
-            setShowEditModal(false);
             if (updated.accessType) setResolvedAccessType(updated.accessType);
             setFetchedInfo({
-              ...playlistInfo,
+              ...effectiveInfo,
               title: updated.title,
               description: updated.description,
               isUserPlaylist: true,

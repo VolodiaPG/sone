@@ -121,6 +121,8 @@ export interface Track {
   mixes?: { TRACK_MIX?: string; MASTER_TRACK_MIX?: string };
   /** From `/playlists/{id}/items`: "track" | "video". */
   itemType?: string;
+  /** A playlist entry's own id; removal goes by it. */
+  itemUuid?: string;
   /** Video thumbnail UUID (videos carry `imageId` instead of `album.cover`). */
   imageId?: string;
   _qid?: string;
@@ -134,6 +136,14 @@ export function getTrackDisplayTitle(track: {
   return track.title;
 }
 
+/** What a radio was started from, so its heading can be shown in any language.
+ *  The title and subtitle saved with it stay English. */
+export interface RadioOf {
+  kind: "track" | "artist";
+  name: string;
+  artistName?: string;
+}
+
 export interface ManualTrackSource {
   type: string;
   id: string | number;
@@ -141,6 +151,7 @@ export interface ManualTrackSource {
   image?: string;
   subtitle?: string;
   mixType?: string;
+  radioOf?: RadioOf;
 }
 
 export interface QueuedTrack extends Track {
@@ -254,6 +265,7 @@ type ViewTarget =
         image?: string;
         subtitle?: string;
         mixType?: string;
+        radioOf?: RadioOf;
         artistId?: number;
         artistName?: string;
         artistPicture?: string;
@@ -414,6 +426,8 @@ export interface StreamInfo {
   audioMode?: string;
   /** "FULL" | "PREVIEW" */
   assetPresentation?: string;
+  /** e.g. "FULL_REQUIRES_SUBSCRIPTION" */
+  previewReason?: string;
   /** "application/dash+xml" | "application/vnd.tidal.bts" */
   manifestMimeType?: string;
   manifestHash?: string;
@@ -558,6 +572,8 @@ export interface HomeTab {
 
 export interface HomeSection {
   title: string;
+  /** Same in every language; missing on v1 rows and older saved pages. */
+  moduleId?: string;
   sectionType: string;
   items: HomeItem[];
   hasMore: boolean;
@@ -567,6 +583,7 @@ export interface HomeSection {
 }
 
 export interface HomePageResponse {
+  title?: string;
   tabs: HomeTab[];
   sections: HomeSection[];
   cursor?: string;
@@ -616,6 +633,8 @@ export interface ArtistPageData {
 
 export interface ArtistPageSection {
   title: string;
+  /** Untitled list of the artist's popular tracks; named where it's shown. */
+  isPopularTracks?: boolean;
   type: string;
   items: (Track | AlbumDetail | ArtistDetail | Playlist | HomeFeedMix)[];
   apiPath?: string;
@@ -643,6 +662,7 @@ export type MediaItemType =
       title: string;
       image?: string;
       subtitle?: string;
+      radioOf?: RadioOf;
     }
   | { type: "artist"; id: number; name: string; picture?: string }
   | {
@@ -674,6 +694,7 @@ export interface PlaybackSource {
   image?: string;
   subtitle?: string;
   mixType?: string;
+  radioOf?: RadioOf;
   tracks: QueuedTrack[];
 }
 
@@ -690,6 +711,7 @@ export interface PlaybackSnapshot {
     image?: string;
     subtitle?: string;
     mixType?: string;
+    radioOf?: RadioOf;
     tracks: Track[];
   } | null;
   contextSource?: {
@@ -699,6 +721,7 @@ export interface PlaybackSnapshot {
     image?: string;
     subtitle?: string;
     mixType?: string;
+    radioOf?: RadioOf;
     tracks: Track[];
   } | null;
 }

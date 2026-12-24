@@ -1,6 +1,9 @@
 import { memo } from "react";
+import { useTranslation } from "react-i18next";
 import { useAtomValue } from "jotai";
 import { currentTrackAtom, streamInfoAtom } from "../atoms/playback";
+import { formatKhz } from "../lib/localeFormat";
+import { getAudioQualityBadge } from "../utils/itemHelpers";
 
 interface QualityBadgeProps {
   onClick?: () => void;
@@ -9,29 +12,27 @@ interface QualityBadgeProps {
 const QualityBadge = memo(function QualityBadge({
   onClick,
 }: QualityBadgeProps) {
+  const { t } = useTranslation("browse");
   const currentTrack = useAtomValue(currentTrackAtom);
   const streamInfo = useAtomValue(streamInfoAtom);
 
-  const quality = streamInfo?.audioQuality || currentTrack?.audioQuality;
-  if (!quality) return null;
+  const badge = getAudioQualityBadge(
+    streamInfo?.audioQuality || currentTrack?.audioQuality,
+  );
+  if (!badge) return null;
 
-  const isMax = quality === "HI_RES_LOSSLESS" || quality === "HI_RES";
-  const isHiFi = quality === "LOSSLESS";
+  const { label } = badge;
+  const isMax = badge.tier === "max";
+  const isHiFi = badge.tier === "hifi";
 
   const parts: string[] = [];
   if (streamInfo?.bitDepth) parts.push(`${streamInfo.bitDepth}-BIT`);
   if (streamInfo?.sampleRate) {
     const sr = streamInfo.sampleRate;
-    parts.push(
-      sr >= 1000
-        ? `${(sr / 1000).toFixed(sr % 1000 === 0 ? 0 : 1)}kHz`
-        : `${sr}Hz`,
-    );
+    parts.push(sr >= 1000 ? `${formatKhz(sr)}kHz` : `${sr}Hz`);
   }
   if (streamInfo?.codec) parts.push(streamInfo.codec);
   const detail = parts.join(" ");
-
-  const label = isMax ? "HI-RES LOSSLESS" : isHiFi ? "LOSSLESS" : "HIGH";
 
   const content = (
     <>
@@ -59,7 +60,7 @@ const QualityBadge = memo(function QualityBadge({
       <button
         type="button"
         onClick={onClick}
-        title="Show signal path"
+        title={t("showSignalPath")}
         className="flex flex-col items-end gap-0.5 cursor-pointer hover:opacity-80 transition-opacity"
       >
         {content}

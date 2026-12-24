@@ -2,8 +2,8 @@
 //! held separately.
 //!
 //! Each OS module exports the same `IdleInhibitor` surface:
-//! `new()`, `async set(seq, sleep, screen, &WebviewWindow)` and
-//! `async uninhibit()`.
+//! `new()`, `async set(seq, sleep, screen, &WebviewWindow)`,
+//! `async report_activity()` and `async uninhibit()`.
 
 #[cfg(target_os = "linux")]
 mod dbus;

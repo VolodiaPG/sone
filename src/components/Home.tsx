@@ -1,6 +1,7 @@
 import { openUrl } from "@tauri-apps/plugin-opener";
 import { Play, Heart, ExternalLink } from "lucide-react";
 import { useState, useEffect, useRef, useCallback } from "react";
+import { useTranslation } from "react-i18next";
 import { useNavigation } from "../hooks/useNavigation";
 import { useHomeFeed, slugOf } from "../hooks/useHomeFeed";
 import { type MediaItemType } from "../types";
@@ -16,13 +17,16 @@ import {
   isDeepLinkItem,
   getDeepLinkUrl,
   isExternalDeepLink,
+  getTaskUrl,
   isRewindItem,
 } from "../utils/itemHelpers";
 import PageContainer from "./PageContainer";
 import RewindArt from "./RewindArt";
 import AiBadge from "./AiBadge";
+import { cardScrollRef } from "../lib/containerColumns";
 
 export default function Home() {
+  const { t } = useTranslation(["browse", "common"]);
   const {
     navigateToPlaylist,
     navigateToFavorites,
@@ -54,7 +58,8 @@ export default function Home() {
     (e: React.MouseEvent, item: any) => {
       e.preventDefault();
       e.stopPropagation();
-      if (isMyTracksItem(item) || isDeepLinkItem(item)) return;
+      if (isMyTracksItem(item) || isDeepLinkItem(item) || getTaskUrl(item))
+        return;
       let mediaItem: MediaItemType | null = null;
 
       if (isMixItem(item, "SHORTCUT_LIST")) {
@@ -108,6 +113,11 @@ export default function Home() {
 
   const handleShortcutClick = useCallback(
     (item: any) => {
+      const taskUrl = getTaskUrl(item);
+      if (taskUrl) {
+        openUrl(taskUrl).catch(() => {});
+        return;
+      }
       if (isDeepLinkItem(item)) {
         const url = getDeepLinkUrl(item);
         if (isExternalDeepLink(item)) {
@@ -270,7 +280,7 @@ export default function Home() {
           {Array.from({ length: 3 }).map((_, i) => (
             <div key={i} className="mb-8">
               <div className="h-7 w-48 bg-th-surface-hover rounded animate-pulse mb-4" />
-              <div className="card-scroll">
+              <div className="card-scroll" ref={cardScrollRef}>
                 <div className="card-scroll-track">
                   {Array.from({ length: 10 }).map((_, j) => (
                     <div key={j} className="card-scroll-item">
@@ -300,20 +310,18 @@ export default function Home() {
             {error ? (
               <>
                 <p className="text-th-text-primary text-sm font-semibold">
-                  Couldn't load Home
+                  {t("home.errorTitle")}
                 </p>
                 <p className="text-th-text-faint text-xs mt-1">{error}</p>
                 <button
                   onClick={handleRetry}
                   className="mt-4 px-4 py-2 text-[12px] font-bold border border-th-border-subtle rounded-full text-th-text-secondary hover:text-th-text-primary hover:border-th-accent/50 transition-colors"
                 >
-                  Retry
+                  {t("home.retry")}
                 </button>
               </>
             ) : (
-              <p className="text-th-text-muted text-sm">
-                Nothing to show here yet
-              </p>
+              <p className="text-th-text-muted text-sm">{t("home.empty")}</p>
             )}
           </div>
         </PageContainer>
@@ -349,7 +357,7 @@ export default function Home() {
                   </div>
                   <div className="flex-1 flex items-center px-3 min-w-0">
                     <span className="font-bold text-[13px] text-th-text-primary truncate">
-                      Loved Tracks
+                      {t("common:lovedTracks")}
                     </span>
                   </div>
                 </div>
@@ -374,7 +382,7 @@ export default function Home() {
                         <div className="w-full h-full bg-th-surface-hover" />
                       )}
                       <div className="absolute inset-0 bg-black/40 flex items-center justify-center opacity-0 group-hover:opacity-100 transition-opacity">
-                        {isExternalDeepLink(item) ? (
+                        {isExternalDeepLink(item) || getTaskUrl(item) ? (
                           <ExternalLink size={18} className="text-white" />
                         ) : (
                           <Play
@@ -408,7 +416,7 @@ export default function Home() {
               {Array.from({ length: 2 }).map((_, i) => (
                 <div key={i} className="mb-8">
                   <div className="h-7 w-48 bg-th-surface-hover rounded animate-pulse mb-4" />
-                  <div className="card-scroll">
+                  <div className="card-scroll" ref={cardScrollRef}>
                     <div className="card-scroll-track">
                       {Array.from({ length: 10 }).map((_, j) => (
                         <div key={j} className="card-scroll-item">

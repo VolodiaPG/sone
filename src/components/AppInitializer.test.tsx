@@ -1,4 +1,4 @@
-import { afterEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { act, cleanup, render, screen } from "@testing-library/react";
 import { Provider, createStore } from "jotai";
 import { invoke } from "@tauri-apps/api/core";
@@ -41,11 +41,19 @@ import { maximizedPlayerAtom } from "../atoms/ui";
 import { updateInfoAtom } from "../atoms/updates";
 import {
   bitPerfectAtom,
+  currentTrackAtom,
+  contextSourceAtom,
+  isPlayingAtom,
+  playbackSourceAtom,
   preMuteVolumeAtom,
+  queueAtom,
   volumeAtom,
 } from "../atoms/playback";
+import { proxySettingsAtom } from "../atoms/proxy";
+import { clearResumePoint, currentResumePoint } from "../lib/playbackPosition";
 import { tvModeAtom, tvVolumeLockedPingAtom } from "../atoms/tv";
 import { getMixItems } from "../api/tidal";
+import { setFormatLocale } from "../lib/localeFormat";
 
 afterEach(() => {
   cleanup();
@@ -74,8 +82,35 @@ it("MPRIS SetFullscreen opens the maximized player and the state is reported bac
   });
 });
 
+it("writes the rates of a resampled track the way the language does", async () => {
+  render(
+    <Provider store={createStore()}>
+      <ToastProvider>
+        <AppInitializer />
+      </ToastProvider>
+    </Provider>,
+  );
+  await act(async () => {});
+  const resample = () =>
+    act(() =>
+      handlers["audio-resampled"]({ payload: { from: 44100, to: 48000 } }),
+    );
+  resample();
+  expect(screen.getByText(/44\.1kHz.*48kHz/)).toBeTruthy();
+  setFormatLocale("de", []);
+  resample();
+  setFormatLocale("en", []);
+  expect(screen.getByText(/44,1kHz.*48kHz/)).toBeTruthy();
+});
+
 it("keeps the update check's answer for TV Settings", async () => {
-  const info = { available: true, current: "1.0.0", latest: "1.1.0", url: "u" };
+  const info = {
+    available: true,
+    current: "1.0.0",
+    latest: "1.1.0",
+    url: "u",
+    appimageUpdatable: false,
+  };
   vi.mocked(invoke).mockImplementation((cmd: string) =>
     Promise.resolve(cmd === "check_for_update" ? info : undefined),
   );
@@ -89,6 +124,94 @@ it("keeps the update check's answer for TV Settings", async () => {
   );
   await act(async () => {});
   expect(store.get(updateInfoAtom)).toEqual(info);
+});
+
+describe("launch update check", () => {
+  beforeEach(() => vi.mocked(invoke).mockClear());
+  const info = (appimageUpdatable: boolean) => ({
+    available: true,
+    current: "1.0.0",
+    latest: "1.1.0",
+    url: "u",
+    appimageUpdatable,
+  });
+  const start = async (
+    onLaunch: unknown,
+    appimageUpdatable = false,
+    install: () => Promise<unknown> = async () => "1.1.0",
+  ) => {
+    vi.mocked(invoke).mockImplementation((cmd: string) => {
+      if (cmd === "get_update_check_on_launch")
+        return Promise.resolve(onLaunch);
+      if (cmd === "check_for_update")
+        return Promise.resolve(info(appimageUpdatable));
+      if (cmd === "install_appimage_update") return install();
+      return Promise.resolve(undefined);
+    });
+    const store = createStore();
+    render(
+      <Provider store={store}>
+        <ToastProvider>
+          <AppInitializer />
+        </ToastProvider>
+      </Provider>,
+    );
+    await act(async () => {});
+    return store;
+  };
+  const checks = () =>
+    vi.mocked(invoke).mock.calls.filter(([cmd]) => cmd === "check_for_update");
+
+  it("skips the check when it is turned off", async () => {
+    await start(false);
+    expect(checks()).toHaveLength(0);
+    expect(screen.queryByText(/update available/i)).toBeNull();
+  });
+
+  it("checks when the setting can't be read", async () => {
+    vi.mocked(invoke).mockImplementation((cmd: string) =>
+      cmd === "get_update_check_on_launch"
+        ? Promise.reject(new Error("x"))
+        : Promise.resolve(cmd === "check_for_update" ? info(false) : undefined),
+    );
+    render(
+      <Provider store={createStore()}>
+        <ToastProvider>
+          <AppInitializer />
+        </ToastProvider>
+      </Provider>,
+    );
+    await act(async () => {});
+    expect(checks()).toHaveLength(1);
+  });
+
+  it("keeps View release for builds that can't update themselves", async () => {
+    await start(true, false);
+    expect(screen.getByText("Update available: SONE v1.1.0")).toBeTruthy();
+    expect(screen.getByRole("button", { name: "View release" })).toBeTruthy();
+    expect(screen.queryByRole("button", { name: "Update" })).toBeNull();
+  });
+
+  it("Update installs the AppImage and Restart now restarts", async () => {
+    await start(true, true);
+    await act(async () => {
+      screen.getByRole("button", { name: "Update" }).click();
+    });
+    expect(invoke).toHaveBeenCalledWith("install_appimage_update");
+    expect(screen.getByText("SONE v1.1.0 is installed")).toBeTruthy();
+    act(() => screen.getByRole("button", { name: "Restart now" }).click());
+    expect(invoke).toHaveBeenCalledWith("restart_after_update");
+  });
+
+  it("a failed install shows the backend's message", async () => {
+    await start(true, true, () =>
+      Promise.reject({ kind: "Update", message: "Can't update here" }),
+    );
+    await act(async () => {
+      screen.getByRole("button", { name: "Update" }).click();
+    });
+    expect(screen.getByText("Can't update here")).toBeTruthy();
+  });
 });
 
 it("fetches a mix again once its outdated copy has been refreshed", async () => {
@@ -188,4 +311,153 @@ describe("network error toast", () => {
     await raise(true);
     expect(screen.queryByText(/Network error/)).toBeNull();
   });
+});
+
+describe("an audio error's message", () => {
+  const LONG = "Technisch: " + "x".repeat(100);
+  const fail = async (
+    message: unknown,
+    rest: object = { kind: "format_change_failed" },
+  ) => {
+    render(
+      <Provider store={createStore()}>
+        <ToastProvider>
+          <AppInitializer />
+        </ToastProvider>
+      </Provider>,
+    );
+    await act(async () => {});
+    await act(async () =>
+      handlers["audio-error"]({
+        payload: { ...rest, message },
+      }),
+    );
+  };
+
+  it("is our own text in full when it is coded", async () => {
+    await fail({
+      kind: "User",
+      message: { code: "overlay.hostInvalid", detail: LONG },
+    });
+    expect(screen.getByText(`Invalid host address: ${LONG}`)).toBeTruthy();
+  });
+
+  it("says why a 24-bit track can't play on a 16-bit DAC", async () => {
+    await fail(
+      { kind: "User", message: { code: "audio.bitDepthUnsupported" } },
+      { kind: "playback_error", cause: "other", position: 0 },
+    );
+    expect(
+      screen.getByText(
+        "This track is 24-bit, but your DAC only supports 16-bit — turn off bit-perfect mode to play it",
+      ),
+    ).toBeTruthy();
+  });
+
+  it("is cut short when it is technical", async () => {
+    await fail({ kind: "Audio", message: LONG });
+    expect(screen.getByText(LONG.slice(0, 80) + "…")).toBeTruthy();
+  });
+
+  it("falls back when there is none", async () => {
+    await fail(undefined);
+    expect(screen.getByText("Playback error")).toBeTruthy();
+  });
+});
+
+describe("a stream that ended early", () => {
+  const track = (id: number) =>
+    ({
+      id,
+      title: `t${id}`,
+      duration: 660,
+      artist: { id: 1, name: "a" },
+    }) as never;
+
+  const endEarly = async (proxy: boolean) => {
+    const store = createStore();
+    store.set(proxySettingsAtom, {
+      ...store.get(proxySettingsAtom),
+      enabled: proxy,
+    });
+    render(
+      <Provider store={store}>
+        <ToastProvider>
+          <AppInitializer />
+        </ToastProvider>
+      </Provider>,
+    );
+    await act(async () => {});
+    store.set(currentTrackAtom, track(1));
+    store.set(queueAtom, [track(2)]);
+    store.set(isPlayingAtom, true);
+    vi.mocked(invoke).mockClear();
+    await act(async () =>
+      handlers["audio-error"]({
+        payload: {
+          kind: "playback_error",
+          message: "Stream ended early at 21.0s of 660.0s",
+          cause: "ended_early",
+          position: 21,
+        },
+      }),
+    );
+    return store;
+  };
+
+  afterEach(() => clearResumePoint());
+
+  it("stops with the interrupted toast and keeps the position, without moving on", async () => {
+    const store = await endEarly(false);
+    expect(screen.getByText(/the stream was interrupted/)).toBeTruthy();
+    expect(currentResumePoint()).toEqual({ trackId: 1, secs: 21 });
+    expect(store.get(isPlayingAtom)).toBe(false);
+    const commands = vi.mocked(invoke).mock.calls.map(([c]) => c);
+    expect(commands).toContain("notify_track_paused");
+    expect(commands).not.toContain("play_tidal_track");
+  });
+
+  it("points at the proxy when one is on", async () => {
+    await endEarly(true);
+    expect(screen.getByText(/check your proxy settings/)).toBeTruthy();
+  });
+});
+
+it("keeps what a radio is based on when the queue is saved and restored", async () => {
+  const radio = {
+    type: "radio",
+    id: "mix-1",
+    name: "Song Radio",
+    radioOf: { kind: "track" as const, name: "Song", artistName: "Band" },
+    tracks: [],
+  };
+  const start = async () => {
+    const store = createStore();
+    render(
+      <Provider store={store}>
+        <ToastProvider>
+          <AppInitializer />
+        </ToastProvider>
+      </Provider>,
+    );
+    await act(async () => {});
+    return store;
+  };
+
+  const before = await start();
+  await act(async () => {
+    before.set(playbackSourceAtom, radio);
+    before.set(contextSourceAtom, radio);
+  });
+  const saved = localStorage.getItem("sone.playback-state.v1");
+  cleanup();
+  localStorage.clear();
+
+  // The backend hands the same text back on the next start.
+  vi.mocked(invoke).mockImplementation((cmd: string) =>
+    Promise.resolve(cmd === "load_playback_queue" ? saved : undefined),
+  );
+  const after = await start();
+  expect(after.get(playbackSourceAtom)).toEqual(radio);
+  expect(after.get(contextSourceAtom)).toEqual(radio);
 });

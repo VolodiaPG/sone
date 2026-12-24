@@ -105,8 +105,7 @@ pub async fn overlay_set_enabled(
     state: State<'_, AppState>,
     enabled: bool,
 ) -> Result<OverlayConnectionInfo, SoneError> {
-    let mut settings = state.load_settings().unwrap_or_default();
-    settings.overlay_enabled = enabled;
+    let settings = state.read_settings()?.unwrap_or_default();
 
     if enabled {
         // Start first — only persist enabled=true if it worked, so a bad
@@ -115,7 +114,7 @@ pub async fn overlay_set_enabled(
     } else {
         stop_server(&state).await;
     }
-    state.save_settings(&settings)?;
+    state.update_settings(|s| s.overlay_enabled = enabled)?;
 
     overlay_get_connection_info(state).await
 }
@@ -126,12 +125,10 @@ pub async fn overlay_set_port(
     port: u16,
 ) -> Result<OverlayConnectionInfo, SoneError> {
     if port < 1024 {
-        return Err(SoneError::Io(
-            "Port must be between 1024 and 65535".to_string(),
-        ));
+        return Err(SoneError::user("overlay.portRange"));
     }
 
-    let old_settings = state.load_settings().unwrap_or_default();
+    let old_settings = state.read_settings()?.unwrap_or_default();
     let mut settings = old_settings.clone();
     settings.overlay_port = port;
 
@@ -141,7 +138,7 @@ pub async fn overlay_set_port(
         let _ = restart_server(&state, &old_settings, false).await;
         return Err(e);
     }
-    state.save_settings(&settings)?;
+    state.update_settings(|s| s.overlay_port = port)?;
 
     overlay_get_connection_info(state).await
 }
@@ -153,23 +150,23 @@ pub async fn overlay_set_host(
 ) -> Result<OverlayConnectionInfo, SoneError> {
     let trimmed = host.trim().to_string();
     if trimmed.is_empty() {
-        return Err(SoneError::Io("Host cannot be empty".to_string()));
+        return Err(SoneError::user("overlay.hostEmpty"));
     }
     // IP literals only; IPv6 must be bracketed, e.g. "[::1]".
     let test = format!("{trimmed}:0");
     if test.parse::<std::net::SocketAddr>().is_err() {
-        return Err(SoneError::Io(format!("Invalid host address: {trimmed}")));
+        return Err(SoneError::user_with("overlay.hostInvalid", trimmed));
     }
 
-    let old_settings = state.load_settings().unwrap_or_default();
+    let old_settings = state.read_settings()?.unwrap_or_default();
     let mut settings = old_settings.clone();
-    settings.overlay_host = trimmed;
+    settings.overlay_host = trimmed.clone();
 
     if let Err(e) = restart_server(&state, &settings, true).await {
         let _ = restart_server(&state, &old_settings, false).await;
         return Err(e);
     }
-    state.save_settings(&settings)?;
+    state.update_settings(|s| s.overlay_host = trimmed)?;
 
     overlay_get_connection_info(state).await
 }

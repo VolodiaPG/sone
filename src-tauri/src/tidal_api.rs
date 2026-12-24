@@ -1,3 +1,4 @@
+use crate::browse::{BrowseSession, BrowseSlot};
 use crate::save_for_later::{self, SaveForLaterPage, SaveForLaterRef};
 use crate::SoneError;
 use serde::{Deserialize, Serialize};
@@ -40,8 +41,8 @@ pub fn is_terminal_sub_status(body: &str) -> bool {
     sub_status(body).is_some_and(|s| TERMINAL_SUB_STATUSES.contains(&s))
 }
 
-/// Body for a synthesized 429. `retryAfterSecs` is machine-readable for the
-/// frontend; `userMessage` is what the user actually sees in an error banner.
+/// Body for a synthesized 429. The frontend builds its own text from
+/// `retryAfterSecs`; `userMessage` is the English fallback text.
 fn rate_limited_error(secs: u64) -> SoneError {
     SoneError::Api {
         status: 429,
@@ -176,6 +177,9 @@ pub struct TidalTrack {
     /// From the `/playlists/{id}/items` wrapper `type` — "track" or "video".
     #[serde(default)]
     pub item_type: Option<String>,
+    /// A playlist entry's own id (`/playlists/{id}/items`); v2 removes by it.
+    #[serde(default)]
+    pub item_uuid: Option<String>,
     /// Video thumbnail UUID (videos carry `imageId` instead of `album.cover`).
     #[serde(default)]
     pub image_id: Option<String>,
@@ -246,6 +250,587 @@ fn parse_playlist_items(items: Vec<Value>) -> Result<Vec<TidalTrack>, SoneError>
         out.push(track);
     }
     Ok(out)
+}
+
+/// One entry of a playlist, as the v2 API removes it: by the entry's own id,
+/// so a sorted, filtered or duplicate-holding view can't pick the wrong one.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PlaylistEntryRef {
+    pub track_id: u64,
+    /// v1's `item.itemUuid`, which is v2's `meta.itemId`.
+    pub item_id: String,
+    /// v1's item `type`: "track" or "video".
+    #[serde(default)]
+    pub item_type: Option<String>,
+    /// Position in the playlist's custom order, when the caller knows it.
+    #[serde(default)]
+    pub index: Option<u32>,
+    #[serde(default)]
+    pub added_at: Option<String>,
+}
+
+fn playlist_item_kind(item_type: Option<&str>) -> &'static str {
+    match item_type {
+        Some("video") => "videos",
+        _ => "tracks",
+    }
+}
+
+fn playlist_item_removal_body(entry: &PlaylistEntryRef) -> Value {
+    playlist_items_removal_body(std::slice::from_ref(entry))
+}
+
+fn playlist_items_removal_body(entries: &[PlaylistEntryRef]) -> Value {
+    let data: Vec<Value> = entries
+        .iter()
+        .map(|e| {
+            serde_json::json!({
+                "id": e.track_id.to_string(),
+                "type": playlist_item_kind(e.item_type.as_deref()),
+                "meta": { "itemId": e.item_id }
+            })
+        })
+        .collect();
+    serde_json::json!({ "data": data })
+}
+
+/// A removed playlist entry, as much as is needed to put it back.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RemovedEntry {
+    pub track_id: u64,
+    #[serde(default)]
+    pub item_type: Option<String>,
+    #[serde(default)]
+    pub added_at: Option<String>,
+    /// Position in the playlist's custom order before removal.
+    pub index: u32,
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RemoveOutcome {
+    pub removed: Vec<RemovedEntry>,
+    /// Selected entries that were no longer in the playlist.
+    pub skipped: usize,
+    pub error: Option<SoneError>,
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RestoreOutcome {
+    pub restored: usize,
+    pub error: Option<SoneError>,
+}
+
+/// Entries to move together, in order, before `position_before` (or to the end).
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PlaylistMoveStep {
+    pub entries: Vec<PlaylistEntryRef>,
+    #[serde(default)]
+    pub position_before: Option<String>,
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MoveOutcome {
+    pub moved: usize,
+    pub error: Option<SoneError>,
+}
+
+fn playlist_items_move_body(entries: &[PlaylistEntryRef], position_before: Option<&str>) -> Value {
+    let mut body = playlist_items_removal_body(entries);
+    if let Some(id) = position_before {
+        body["meta"] = serde_json::json!({ "positionBefore": id });
+    }
+    body
+}
+
+/// The v1 API dates entries as `...+0000`; v2 wants an RFC 3339 offset.
+fn rfc3339_added_at(raw: &str) -> Option<String> {
+    let s = raw.trim();
+    let b = s.as_bytes();
+    let n = b.len();
+    let fixed =
+        if n > 19 && matches!(b[n - 5], b'+' | b'-') && b[n - 4..].iter().all(u8::is_ascii_digit) {
+            format!("{}:{}", &s[..n - 2], &s[n - 2..])
+        } else {
+            s.to_string()
+        };
+    is_rfc3339(&fixed).then_some(fixed)
+}
+
+fn is_rfc3339(s: &str) -> bool {
+    let b = s.as_bytes();
+    let num = |r: std::ops::Range<usize>| -> Option<u32> {
+        let part = b.get(r)?;
+        if part.iter().all(u8::is_ascii_digit) {
+            std::str::from_utf8(part).ok()?.parse().ok()
+        } else {
+            None
+        }
+    };
+    let fixed_shape = b.len() >= 20
+        && b[4] == b'-'
+        && b[7] == b'-'
+        && matches!(b[10], b'T' | b't')
+        && b[13] == b':'
+        && b[16] == b':';
+    if !fixed_shape {
+        return false;
+    }
+    let (Some(_), Some(month), Some(day), Some(hour), Some(min), Some(sec)) = (
+        num(0..4),
+        num(5..7),
+        num(8..10),
+        num(11..13),
+        num(14..16),
+        num(17..19),
+    ) else {
+        return false;
+    };
+    if !(1..=12).contains(&month) || !(1..=31).contains(&day) || hour > 23 || min > 59 || sec > 60 {
+        return false;
+    }
+    let mut i = 19;
+    if b[i] == b'.' {
+        let digits = b[i + 1..].iter().take_while(|c| c.is_ascii_digit()).count();
+        if digits == 0 {
+            return false;
+        }
+        i += 1 + digits;
+    }
+    match &b[i..] {
+        [b'Z' | b'z'] => true,
+        [b'+' | b'-', ..] if b.len() - i == 6 && b[i + 3] == b':' => {
+            matches!((num(i + 1..i + 3), num(i + 4..i + 6)), (Some(h), Some(m)) if h <= 23 && m <= 59)
+        }
+        _ => false,
+    }
+}
+
+fn playlist_items_insert_body(items: &[RemovedEntry], position_before: Option<&str>) -> Value {
+    let data: Vec<Value> = items
+        .iter()
+        .map(|e| {
+            let mut item = serde_json::json!({
+                "id": e.track_id.to_string(),
+                "type": playlist_item_kind(e.item_type.as_deref()),
+            });
+            if let Some(at) = e.added_at.as_deref().and_then(rfc3339_added_at) {
+                item["meta"] = serde_json::json!({ "addedAt": at });
+            }
+            item
+        })
+        .collect();
+    let mut meta = serde_json::json!({ "onDuplicates": "ADD" });
+    if let Some(id) = position_before {
+        meta["positionBefore"] = Value::String(id.to_string());
+    }
+    serde_json::json!({ "data": data, "meta": meta })
+}
+
+/// Groups `removed` by the entry each must be inserted before, so that
+/// reinserting the groups in order puts every entry back at its own index.
+/// `current_ids` holds one slot per playlist entry; `None` keeps the place of
+/// an entry whose id is unknown.
+fn plan_restore(
+    removed: &[RemovedEntry],
+    current_ids: &[Option<String>],
+) -> Vec<(Option<String>, Vec<RemovedEntry>)> {
+    let mut sorted = removed.to_vec();
+    sorted.sort_by_key(|e| e.index);
+    let mut list: Vec<Option<&str>> = current_ids.iter().map(|id| id.as_deref()).collect();
+    let mut plan: Vec<(Option<String>, Vec<RemovedEntry>)> = Vec::new();
+    for entry in sorted {
+        let at = (entry.index as usize).min(list.len());
+        let before = list[at..].iter().find_map(|id| *id).map(str::to_string);
+        list.insert(at, None);
+        match plan.last_mut() {
+            Some((pos, group)) if *pos == before => group.push(entry),
+            _ => plan.push((before, vec![entry])),
+        }
+    }
+    plan
+}
+
+const PLAYLIST_WRITE_CHUNK: usize = 50;
+const PLAYLIST_MOVE_CHUNK: usize = 20;
+const PLAYLIST_SNAPSHOT_PAGE: u32 = 100;
+
+fn chunked<T>(items: &[T], n: usize) -> std::slice::Chunks<'_, T> {
+    items.chunks(n)
+}
+
+/// Sends chunks in order and stops at the first failure. Returns how many
+/// items landed, and the failure if there was one.
+async fn run_chunks<'a, T, F, Fut>(
+    chunks: impl IntoIterator<Item = &'a [T]>,
+    mut send: F,
+) -> (usize, Option<SoneError>)
+where
+    T: 'a,
+    F: FnMut(&'a [T]) -> Fut,
+    Fut: std::future::Future<Output = Result<(), SoneError>>,
+{
+    let mut landed = 0;
+    for chunk in chunks {
+        if let Err(e) = send(chunk).await {
+            return (landed, Some(e));
+        }
+        landed += chunk.len();
+    }
+    (landed, None)
+}
+
+/// One raw playlist entry, in custom order. Every entry the API lists gets a
+/// slot, even one it sent without an item, so positions stay true.
+#[derive(Debug, Clone, Default)]
+struct PlaylistSlot {
+    item_id: Option<String>,
+    date_added: Option<String>,
+}
+
+struct PlaylistSlotsPage {
+    slots: Vec<PlaylistSlot>,
+    total: u32,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct PlaylistItemsResponse {
+    items: Vec<Value>,
+    total_number_of_items: u32,
+    #[serde(default)]
+    offset: u32,
+    #[serde(default)]
+    limit: u32,
+}
+
+fn playlist_slots(items: &[Value]) -> Vec<PlaylistSlot> {
+    items
+        .iter()
+        .map(|entry| {
+            let field = |name: &str| {
+                entry
+                    .get("item")
+                    .and_then(|item| item.get(name))
+                    .and_then(|v| v.as_str())
+                    .map(str::to_string)
+            };
+            PlaylistSlot {
+                item_id: field("itemUuid"),
+                date_added: field("dateAdded"),
+            }
+        })
+        .collect()
+}
+
+/// The playlist calls bulk remove/restore needs, so the flow can be tested
+/// without HTTP.
+trait PlaylistItemsApi {
+    /// One page of the playlist in its custom order.
+    async fn page(&self, offset: u32, limit: u32) -> Result<PlaylistSlotsPage, SoneError>;
+    async fn delete(&self, entries: &[PlaylistEntryRef]) -> Result<(), SoneError>;
+    async fn insert(
+        &self,
+        items: &[RemovedEntry],
+        position_before: Option<&str>,
+    ) -> Result<(), SoneError>;
+    async fn move_items(
+        &self,
+        entries: &[PlaylistEntryRef],
+        position_before: Option<&str>,
+    ) -> Result<(), SoneError>;
+}
+
+/// Pages the custom order from the start; `more` sees each page and says
+/// whether another is needed.
+async fn fetch_custom_order<A: PlaylistItemsApi>(
+    api: &A,
+    mut more: impl FnMut(&[PlaylistSlot]) -> bool,
+) -> Result<Vec<PlaylistSlot>, SoneError> {
+    let mut slots: Vec<PlaylistSlot> = Vec::new();
+    loop {
+        let page = api.page(slots.len() as u32, PLAYLIST_SNAPSHOT_PAGE).await?;
+        let fetched = page.slots.len();
+        let wants_more = more(&page.slots);
+        slots.extend(page.slots);
+        if !wants_more || fetched == 0 || slots.len() as u32 >= page.total {
+            return Ok(slots);
+        }
+    }
+}
+
+async fn remove_entries_via<A: PlaylistItemsApi>(
+    api: &A,
+    entries: &[PlaylistEntryRef],
+) -> RemoveOutcome {
+    let mut seen = std::collections::HashSet::new();
+    let mut entries: Vec<PlaylistEntryRef> = entries
+        .iter()
+        .filter(|e| seen.insert(e.item_id.clone()))
+        .cloned()
+        .collect();
+
+    let mut skipped = 0;
+    let mut unresolved: std::collections::HashSet<String> = entries
+        .iter()
+        .filter(|e| e.index.is_none())
+        .map(|e| e.item_id.clone())
+        .collect();
+    if !unresolved.is_empty() {
+        // One snapshot before any DELETE: removing first would shift indices.
+        let snapshot = fetch_custom_order(api, |page| {
+            for slot in page {
+                if let Some(id) = &slot.item_id {
+                    unresolved.remove(id);
+                }
+            }
+            !unresolved.is_empty()
+        })
+        .await;
+        let snapshot = match snapshot {
+            Ok(s) => s,
+            Err(e) => {
+                return RemoveOutcome {
+                    removed: Vec::new(),
+                    skipped: 0,
+                    error: Some(e),
+                }
+            }
+        };
+        let positions: std::collections::HashMap<&str, (u32, Option<&String>)> = snapshot
+            .iter()
+            .enumerate()
+            .filter_map(|(i, slot)| {
+                slot.item_id
+                    .as_deref()
+                    .map(|id| (id, (i as u32, slot.date_added.as_ref())))
+            })
+            .collect();
+        let before = entries.len();
+        entries.retain_mut(|e| {
+            if e.index.is_some() {
+                return true;
+            }
+            let Some((index, date_added)) = positions.get(e.item_id.as_str()) else {
+                return false;
+            };
+            e.index = Some(*index);
+            if e.added_at.is_none() {
+                e.added_at = date_added.cloned();
+            }
+            true
+        });
+        skipped = before - entries.len();
+    }
+
+    let (landed, error) = run_chunks(chunked(&entries, PLAYLIST_WRITE_CHUNK), |chunk| {
+        api.delete(chunk)
+    })
+    .await;
+    let removed = entries[..landed]
+        .iter()
+        .map(|e| RemovedEntry {
+            track_id: e.track_id,
+            item_type: e.item_type.clone(),
+            added_at: e.added_at.clone(),
+            index: e.index.unwrap_or_default(),
+        })
+        .collect();
+    RemoveOutcome {
+        removed,
+        skipped,
+        error,
+    }
+}
+
+async fn restore_entries_via<A: PlaylistItemsApi>(
+    api: &A,
+    removed: &[RemovedEntry],
+) -> RestoreOutcome {
+    let Some(max_index) = removed.iter().map(|e| e.index).max() else {
+        return RestoreOutcome {
+            restored: 0,
+            error: None,
+        };
+    };
+    let needed = max_index as usize + 1;
+    let mut fetched = 0;
+    let current = match fetch_custom_order(api, |page| {
+        fetched += page.len();
+        fetched < needed
+    })
+    .await
+    {
+        Ok(c) => c,
+        Err(e) => {
+            return RestoreOutcome {
+                restored: 0,
+                error: Some(e),
+            }
+        }
+    };
+    let current_ids: Vec<Option<String>> = current.into_iter().map(|s| s.item_id).collect();
+
+    let mut restored = 0;
+    for (position_before, group) in plan_restore(removed, &current_ids) {
+        let before = position_before.as_deref();
+        let (landed, error) = run_chunks(chunked(&group, PLAYLIST_WRITE_CHUNK), |chunk| {
+            api.insert(chunk, before)
+        })
+        .await;
+        restored += landed;
+        if error.is_some() {
+            return RestoreOutcome { restored, error };
+        }
+    }
+    RestoreOutcome {
+        restored,
+        error: None,
+    }
+}
+
+async fn move_entries_via<A: PlaylistItemsApi>(api: &A, steps: &[PlaylistMoveStep]) -> MoveOutcome {
+    let target_is_moved = steps.iter().any(|step| {
+        step.position_before
+            .as_deref()
+            .is_some_and(|before| step.entries.iter().any(|e| e.item_id == before))
+    });
+    if target_is_moved {
+        return MoveOutcome {
+            moved: 0,
+            error: Some(SoneError::Parse(
+                "move target is one of the moved entries".into(),
+            )),
+        };
+    }
+
+    let mut seen = std::collections::HashSet::new();
+    let mut moved = 0;
+    for step in steps {
+        let entries: Vec<PlaylistEntryRef> = step
+            .entries
+            .iter()
+            .filter(|e| seen.insert(e.item_id.clone()))
+            .cloned()
+            .collect();
+        let before = step.position_before.as_deref();
+        let (landed, error) = run_chunks(chunked(&entries, PLAYLIST_MOVE_CHUNK), |chunk| {
+            api.move_items(chunk, before)
+        })
+        .await;
+        moved += landed;
+        if error.is_some() {
+            return MoveOutcome { moved, error };
+        }
+    }
+    MoveOutcome { moved, error: None }
+}
+
+/// Takes the client lock per request, so playback isn't held up for the
+/// length of a bulk edit.
+struct PlaylistItemsClient<'a> {
+    client: &'a tokio::sync::Mutex<TidalClient>,
+    playlist_id: &'a str,
+}
+
+impl PlaylistItemsApi for PlaylistItemsClient<'_> {
+    async fn page(&self, offset: u32, limit: u32) -> Result<PlaylistSlotsPage, SoneError> {
+        self.client
+            .lock()
+            .await
+            .get_playlist_slots_page(self.playlist_id, offset, limit)
+            .await
+    }
+
+    async fn delete(&self, entries: &[PlaylistEntryRef]) -> Result<(), SoneError> {
+        self.client
+            .lock()
+            .await
+            .playlist_items_request(
+                reqwest::Method::DELETE,
+                self.playlist_id,
+                &playlist_items_removal_body(entries),
+            )
+            .await
+    }
+
+    async fn insert(
+        &self,
+        items: &[RemovedEntry],
+        position_before: Option<&str>,
+    ) -> Result<(), SoneError> {
+        self.client
+            .lock()
+            .await
+            .playlist_items_request(
+                reqwest::Method::POST,
+                self.playlist_id,
+                &playlist_items_insert_body(items, position_before),
+            )
+            .await
+    }
+
+    async fn move_items(
+        &self,
+        entries: &[PlaylistEntryRef],
+        position_before: Option<&str>,
+    ) -> Result<(), SoneError> {
+        self.client
+            .lock()
+            .await
+            .playlist_items_request(
+                reqwest::Method::PATCH,
+                self.playlist_id,
+                &playlist_items_move_body(entries, position_before),
+            )
+            .await
+    }
+}
+
+/// Removes many entries, DELETE-ing 50 at a time and stopping at the first
+/// failed chunk; `removed` lists only what landed.
+pub async fn remove_playlist_entries(
+    client: &tokio::sync::Mutex<TidalClient>,
+    playlist_id: &str,
+    entries: &[PlaylistEntryRef],
+) -> RemoveOutcome {
+    let api = PlaylistItemsClient {
+        client,
+        playlist_id,
+    };
+    remove_entries_via(&api, entries).await
+}
+
+/// Puts removed entries back at their original custom-order positions.
+pub async fn restore_playlist_entries(
+    client: &tokio::sync::Mutex<TidalClient>,
+    playlist_id: &str,
+    removed: &[RemovedEntry],
+) -> RestoreOutcome {
+    let api = PlaylistItemsClient {
+        client,
+        playlist_id,
+    };
+    restore_entries_via(&api, removed).await
+}
+
+/// Moves entries step by step, PATCH-ing 20 at a time and stopping at the
+/// first failed chunk; `moved` counts only what landed.
+pub async fn move_playlist_entries(
+    client: &tokio::sync::Mutex<TidalClient>,
+    playlist_id: &str,
+    steps: &[PlaylistMoveStep],
+) -> MoveOutcome {
+    let api = PlaylistItemsClient {
+        client,
+        playlist_id,
+    };
+    move_entries_via(&api, steps).await
 }
 
 #[derive(Debug, Serialize, Deserialize, Clone)]
@@ -601,6 +1186,9 @@ pub struct StreamInfo {
     /// "FULL" | "PREVIEW"
     #[serde(default)]
     pub asset_presentation: Option<String>,
+    /// Why a preview was served, e.g. "FULL_REQUIRES_SUBSCRIPTION".
+    #[serde(default)]
+    pub preview_reason: Option<String>,
     /// Raw MPD/DASH manifest XML when the stream is DASH.
     /// `None` for BTS (single-URL) streams.
     #[serde(default)]
@@ -1272,6 +1860,9 @@ pub struct HomePageSection {
     pub api_path: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub header: Option<Value>,
+    /// Identifies the row in every language, unlike `title`.
+    #[serde(default)]
+    pub module_id: Option<String>,
 }
 
 #[derive(Debug, Serialize, Deserialize, Clone)]
@@ -1286,6 +1877,9 @@ pub struct HomeTab {
 #[derive(Debug, Serialize, Deserialize, Clone, Default)]
 #[serde(rename_all = "camelCase")]
 pub struct HomePageResponse {
+    /// The page's own title; the home feed has none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub title: Option<String>,
     #[serde(default)]
     pub tabs: Vec<HomeTab>,
     pub sections: Vec<HomePageSection>,
@@ -1303,6 +1897,23 @@ pub struct DeviceAuthResponse {
     pub interval: u64,
 }
 
+/// Reads a sign-in reply. These carry login tokens, and serde quotes the value
+/// it rejects, so the error names a missing field or a position, never content.
+fn parse_auth_reply<T: serde::de::DeserializeOwned>(body: &str) -> Result<T, SoneError> {
+    serde_json::from_str(body).map_err(|e| {
+        let message = e.to_string();
+        SoneError::Parse(if message.starts_with("missing field") {
+            message
+        } else {
+            format!(
+                "unexpected sign-in reply at line {} column {}",
+                e.line(),
+                e.column()
+            )
+        })
+    })
+}
+
 /// Invoked with freshly refreshed tokens so the caller can persist them.
 pub type TokenPersist = Arc<dyn Fn(&AuthTokens) + Send + Sync>;
 
@@ -1316,8 +1927,13 @@ pub struct TidalClient {
     /// The user's country code from their Tidal session (e.g. "US", "GB", "DE").
     /// Populated after authentication via get_session_info().
     pub country_code: String,
+    pub locale: &'static str,
     token_persist: Option<TokenPersist>,
     gate: Arc<crate::rate_gate::RateGate>,
+    browse: Arc<BrowseSlot>,
+    /// Set on the throwaway clients pages use: they can't refresh a login.
+    read_only: bool,
+    rejected: bool,
 }
 
 impl TidalClient {
@@ -1328,8 +1944,56 @@ impl TidalClient {
             client_id: String::new(),
             client_secret: String::new(),
             country_code: "US".to_string(),
+            locale: crate::language::DEFAULT_LOCALE,
             token_persist: None,
             gate: Arc::new(crate::rate_gate::RateGate::new()),
+            browse: Arc::default(),
+            read_only: false,
+            rejected: false,
+        }
+    }
+
+    /// A throwaway client for one page read. It never refreshes or saves a
+    /// login; after a 401 it sends nothing more.
+    pub fn read_only(
+        http: crate::proxy_http::ProxiedHttp,
+        gate: Arc<crate::rate_gate::RateGate>,
+        session: &BrowseSession,
+    ) -> Self {
+        Self {
+            tokens: Some(AuthTokens {
+                access_token: session.access_token.clone(),
+                refresh_token: String::new(),
+                expires_in: 0,
+                token_type: "Bearer".to_string(),
+                user_id: Some(session.user_id),
+            }),
+            country_code: session.country_code.clone(),
+            gate,
+            read_only: true,
+            ..Self::new(http)
+        }
+    }
+
+    /// A read-only client got a 401, so its result can't be trusted: some page
+    /// functions swallow the error.
+    pub fn was_rejected(&self) -> bool {
+        self.rejected
+    }
+
+    pub fn browse_slot(&self) -> Arc<BrowseSlot> {
+        self.browse.clone()
+    }
+
+    /// A copy for slow uploads, so they don't hold the shared client's lock.
+    /// Never refresh tokens on it: the shared client owns the refresh token.
+    pub fn detached(&self) -> Self {
+        Self {
+            tokens: self.tokens.clone(),
+            country_code: self.country_code.clone(),
+            locale: self.locale,
+            gate: Arc::clone(&self.gate),
+            ..Self::new(self.http.clone())
         }
     }
 
@@ -1338,9 +2002,39 @@ impl TidalClient {
         self.token_persist = Some(persist);
     }
 
+    /// Every login starts here, so pages stop using the previous one until
+    /// `get_session_info` confirms the new one.
     pub fn set_credentials(&mut self, client_id: &str, client_secret: &str) {
+        self.browse.close();
         self.client_id = client_id.to_string();
         self.client_secret = client_secret.to_string();
+    }
+
+    /// Forget the account. Client credentials stay for the next login.
+    pub fn end_session(&mut self) {
+        self.browse.close();
+        self.tokens = None;
+        self.country_code = "US".to_string();
+    }
+
+    fn adopt_refreshed(&mut self, tokens: AuthTokens) {
+        self.browse.renew(&tokens.access_token);
+        // Persist immediately: the auto-refresh on 401 is the common path, and
+        // without this the stored token stays stale forever.
+        if let Some(persist) = &self.token_persist {
+            persist(&tokens);
+        }
+        self.tokens = Some(tokens);
+    }
+
+    fn adopt_session(&mut self, user_id: u64, country: Option<String>) {
+        let Some(country) = country.filter(|cc| !cc.is_empty()) else {
+            return;
+        };
+        if let Some(tokens) = &self.tokens {
+            self.browse.open(user_id, &tokens.access_token, &country);
+        }
+        self.country_code = country;
     }
 
     /// The one place a request this client makes is actually sent.
@@ -1464,8 +2158,7 @@ impl TidalClient {
             user_id: Option<u64>,
         }
 
-        let parsed = serde_json::from_str::<RefreshResponse>(&body)
-            .map_err(|e| SoneError::Parse(format!("{} - Body: {}", e, body)))?;
+        let parsed = parse_auth_reply::<RefreshResponse>(&body)?;
 
         let new_tokens = AuthTokens {
             access_token: parsed.access_token,
@@ -1475,12 +2168,7 @@ impl TidalClient {
             user_id: parsed.user_id.or(old_user_id),
         };
 
-        self.tokens = Some(new_tokens.clone());
-        // Persist immediately: the auto-refresh on 401 is the common path, and
-        // without this the stored token stays stale forever.
-        if let Some(persist) = &self.token_persist {
-            persist(&new_tokens);
-        }
+        self.adopt_refreshed(new_tokens.clone());
         Ok(new_tokens)
     }
 
@@ -1499,7 +2187,7 @@ impl TidalClient {
 
     /// Perform an authenticated GET, check status, and return the raw body string.
     /// Use for endpoints that need custom post-processing after status validation.
-    async fn api_get_body(
+    pub(crate) async fn api_get_body(
         &mut self,
         path: &str,
         query: &[(&str, &str)],
@@ -1550,6 +2238,13 @@ impl TidalClient {
         url: &str,
         query: &[(&str, &str)],
     ) -> Result<reqwest::Response, SoneError> {
+        if self.rejected {
+            return Err(SoneError::Api {
+                status: 401,
+                body: String::new(),
+            });
+        }
+
         // 1. Get current token (clone to avoid borrow)
         let access_token = self
             .tokens
@@ -1570,10 +2265,14 @@ impl TidalClient {
 
         // 3. Check 401
         if response.status() == reqwest::StatusCode::UNAUTHORIZED {
+            let body = response.text().await.unwrap_or_default();
+            if self.read_only {
+                self.rejected = true;
+                return Err(SoneError::Api { status: 401, body });
+            }
             // A 401 carrying a playbackinfo sub-status is not auth expiry.
             // Refreshing costs a token round-trip, a settings rewrite and a
             // second GET, and the answer never changes.
-            let body = response.text().await.unwrap_or_default();
             if is_playbackinfo_sub_status(&body) {
                 log::warn!(
                     "[authenticated_get] {} -> 401 playbackinfo sub-status, not retrying: {}",
@@ -1643,8 +2342,7 @@ impl TidalClient {
             });
         }
 
-        serde_json::from_str::<DeviceAuthResponse>(&body)
-            .map_err(|e| SoneError::Parse(format!("{} - Body: {}", e, body)))
+        parse_auth_reply::<DeviceAuthResponse>(&body)
     }
 
     pub async fn poll_device_token(
@@ -1688,8 +2386,7 @@ impl TidalClient {
             });
         }
 
-        let tokens = serde_json::from_str::<AuthTokens>(&body)
-            .map_err(|e| SoneError::Parse(format!("{} - Body: {}", e, body)))?;
+        let tokens = parse_auth_reply::<AuthTokens>(&body)?;
 
         self.tokens = Some(tokens.clone());
         Ok(Some(tokens))
@@ -1730,8 +2427,7 @@ impl TidalClient {
             });
         }
 
-        let tokens = serde_json::from_str::<AuthTokens>(&body)
-            .map_err(|e| SoneError::Parse(format!("{} - Body: {}", e, body)))?;
+        let tokens = parse_auth_reply::<AuthTokens>(&body)?;
 
         self.tokens = Some(tokens.clone());
         Ok(tokens)
@@ -1789,12 +2485,7 @@ impl TidalClient {
         let data: SessionResponse =
             serde_json::from_str(&body).map_err(|e| SoneError::Parse(e.to_string()))?;
 
-        // Store the user's country code for all subsequent API calls
-        if let Some(cc) = data.country_code {
-            if !cc.is_empty() {
-                self.country_code = cc;
-            }
-        }
+        self.adopt_session(data.user_id, data.country_code);
         Ok(data.user_id)
     }
 
@@ -2108,6 +2799,52 @@ impl TidalClient {
         Ok(())
     }
 
+    pub async fn remove_playlist_entry(
+        &self,
+        playlist_id: &str,
+        entry: &PlaylistEntryRef,
+    ) -> Result<(), SoneError> {
+        self.playlist_items_request(
+            reqwest::Method::DELETE,
+            playlist_id,
+            &playlist_item_removal_body(entry),
+        )
+        .await
+    }
+
+    async fn playlist_items_request(
+        &self,
+        method: reqwest::Method,
+        playlist_id: &str,
+        body: &Value,
+    ) -> Result<(), SoneError> {
+        let tokens = self.tokens.as_ref().ok_or(SoneError::NotAuthenticated)?;
+        let (generation, client) = self.client_at()?;
+        let req = client
+            .request(
+                method,
+                format!(
+                    "{}/playlists/{}/relationships/items",
+                    TIDAL_OPENAPI_URL, playlist_id
+                ),
+            )
+            .header("Authorization", format!("Bearer {}", tokens.access_token))
+            .header("Content-Type", "application/vnd.api+json")
+            .query(&[("countryCode", self.country_code.as_str())])
+            .json(body);
+        let response = self.send(generation, req).await?;
+
+        let status = response.status();
+        if !status.is_success() {
+            let body = response.text().await.unwrap_or_default();
+            return Err(SoneError::Api {
+                status: status.as_u16(),
+                body,
+            });
+        }
+        Ok(())
+    }
+
     pub async fn delete_playlist(&self, playlist_id: &str) -> Result<(), SoneError> {
         let tokens = self.tokens.as_ref().ok_or(SoneError::NotAuthenticated)?;
 
@@ -2314,19 +3051,7 @@ impl TidalClient {
                 &params,
             )
             .await?;
-
-        #[derive(Deserialize)]
-        #[serde(rename_all = "camelCase")]
-        struct ItemsResponse {
-            items: Vec<Value>,
-            total_number_of_items: u32,
-            #[serde(default)]
-            offset: u32,
-            #[serde(default)]
-            limit: u32,
-        }
-
-        let data: ItemsResponse = serde_json::from_str(&body)
+        let data: PlaylistItemsResponse = serde_json::from_str(&body)
             .map_err(|e| SoneError::Parse(format!("{} - Body: {}", e, body)))?;
         let items = parse_playlist_items(data.items)?;
         Ok(PaginatedTracks {
@@ -2334,6 +3059,34 @@ impl TidalClient {
             total_number_of_items: data.total_number_of_items,
             offset: data.offset,
             limit: data.limit,
+        })
+    }
+
+    /// One page of raw entries in custom order, for position bookkeeping.
+    async fn get_playlist_slots_page(
+        &mut self,
+        playlist_id: &str,
+        offset: u32,
+        limit: u32,
+    ) -> Result<PlaylistSlotsPage, SoneError> {
+        let cc = self.country_code.clone();
+        let limit_str = limit.to_string();
+        let offset_str = offset.to_string();
+        let body = self
+            .api_get_body(
+                &format!("/playlists/{}/items", playlist_id),
+                &[
+                    ("countryCode", &cc),
+                    ("limit", &limit_str),
+                    ("offset", &offset_str),
+                ],
+            )
+            .await?;
+        let data: PlaylistItemsResponse = serde_json::from_str(&body)
+            .map_err(|e| SoneError::Parse(format!("{} - Body: {}", e, body)))?;
+        Ok(PlaylistSlotsPage {
+            slots: playlist_slots(&data.items),
+            total: data.total_number_of_items,
         })
     }
 
@@ -2485,7 +3238,11 @@ impl TidalClient {
         }
 
         let data: FavoriteTracksResponse = serde_json::from_str(&body)
-            .map_err(|e| SoneError::Parse(format!("{} - Body: {}", e, body)))?;
+            .map_err(|e| {
+            // Up to 2000 tracks: too much for a log or an MCP client's chat.
+            let start: String = body.chars().take(500).collect();
+            SoneError::Parse(format!("{} - Body: {}", e, start))
+        })?;
         Ok(PaginatedTracks {
             items: data
                 .items
@@ -2722,8 +3479,9 @@ impl TidalClient {
         Ok(())
     }
 
-    pub async fn get_favorite_video_ids(&self, user_id: u64) -> Result<Vec<u64>, SoneError> {
-        let tokens = self.tokens.as_ref().ok_or(SoneError::NotAuthenticated)?;
+    pub async fn get_favorite_video_ids(&mut self, user_id: u64) -> Result<Vec<u64>, SoneError> {
+        let cc = self.country_code.clone();
+        let path = format!("/users/{}/favorites/videos", user_id);
 
         // The favorites/videos content endpoint caps page size (a single
         // limit=10000 request is rejected — which left every video heart empty on
@@ -2734,30 +3492,18 @@ impl TidalClient {
         loop {
             let limit_str = PAGE.to_string();
             let offset_str = offset.to_string();
-            let (generation, client) = self.client_at()?;
-            let req = client
-                .get(format!(
-                    "{}/users/{}/favorites/videos",
-                    TIDAL_API_URL, user_id
-                ))
-                .header("Authorization", format!("Bearer {}", tokens.access_token))
-                .query(&[
-                    ("countryCode", self.country_code.as_str()),
-                    ("limit", limit_str.as_str()),
-                    ("offset", offset_str.as_str()),
-                    ("order", "DATE"),
-                    ("orderDirection", "DESC"),
-                ]);
-            let response = self.send(generation, req).await?;
-
-            let status = response.status();
-            let body = response.text().await.unwrap_or_default();
-            if !status.is_success() {
-                return Err(SoneError::Api {
-                    status: status.as_u16(),
-                    body,
-                });
-            }
+            let body = self
+                .api_get_body(
+                    &path,
+                    &[
+                        ("countryCode", &cc),
+                        ("limit", &limit_str),
+                        ("offset", &offset_str),
+                        ("order", "DATE"),
+                        ("orderDirection", "DESC"),
+                    ],
+                )
+                .await?;
 
             // Parse leniently: pull each item's id directly. Deserializing the full
             // TidalVideo would fail the whole page if any one favorite is missing a
@@ -3113,28 +3859,21 @@ impl TidalClient {
         Ok(data.items.into_iter().map(|f| f.item.id).collect())
     }
 
-    pub async fn get_all_favorite_ids(&self, user_id: u64) -> Result<AllFavoriteIds, SoneError> {
-        let tokens = self.tokens.as_ref().ok_or(SoneError::NotAuthenticated)?;
-        let (generation, client) = self.client_at()?;
-        let req = client
-            .get(format!("{}/users/{}/favorites/ids", TIDAL_API_URL, user_id))
-            .header("Authorization", format!("Bearer {}", tokens.access_token))
-            .query(&[
-                ("countryCode", self.country_code.as_str()),
-                ("locale", "en_US"),
-                ("deviceType", "BROWSER"),
-            ]);
-        let response = self.send(generation, req).await?;
-
-        let status = response.status();
-        let body = response.text().await.unwrap_or_default();
-
-        if !status.is_success() {
-            return Err(SoneError::Api {
-                status: status.as_u16(),
-                body,
-            });
-        }
+    pub async fn get_all_favorite_ids(
+        &mut self,
+        user_id: u64,
+    ) -> Result<AllFavoriteIds, SoneError> {
+        let cc = self.country_code.clone();
+        let body = self
+            .api_get_body(
+                &format!("/users/{}/favorites/ids", user_id),
+                &[
+                    ("countryCode", &cc),
+                    ("locale", "en_US"),
+                    ("deviceType", "BROWSER"),
+                ],
+            )
+            .await?;
 
         let raw: std::collections::HashMap<String, Vec<String>> =
             serde_json::from_str(&body).map_err(|e| SoneError::Parse(e.to_string()))?;
@@ -3859,6 +4598,10 @@ impl TidalClient {
             track_replay_gain: Option<f64>,
             #[serde(default)]
             track_peak_amplitude: Option<f64>,
+            #[serde(default)]
+            asset_presentation: Option<String>,
+            #[serde(default)]
+            preview_reason: Option<String>,
         }
 
         let data = serde_json::from_str::<PlaybackInfo>(&body)
@@ -3920,7 +4663,8 @@ impl TidalClient {
                 sample_rate: data.sample_rate,
                 audio_quality: data.audio_quality.clone(),
                 audio_mode: None,
-                asset_presentation: None,
+                asset_presentation: data.asset_presentation.clone(),
+                preview_reason: data.preview_reason.clone(),
                 manifest: Some(manifest_str),
                 manifest_mime_type: None,
                 manifest_hash: None,
@@ -3964,7 +4708,8 @@ impl TidalClient {
             sample_rate: data.sample_rate,
             audio_quality: data.audio_quality.clone(),
             audio_mode: None,
-            asset_presentation: None,
+            asset_presentation: data.asset_presentation,
+            preview_reason: data.preview_reason,
             manifest: None,
             manifest_mime_type: None,
             manifest_hash: None,
@@ -4346,7 +5091,7 @@ impl TidalClient {
 
         let mut params: Vec<(&str, &str)> = vec![
             ("countryCode", &country_code),
-            ("locale", "en_US"),
+            ("locale", self.locale),
             ("deviceType", "BROWSER"),
             ("platform", "WEB"),
         ];
@@ -4415,7 +5160,7 @@ impl TidalClient {
                 &[
                     ("countryCode", &cc),
                     ("deviceType", "BROWSER"),
-                    ("locale", "en_US"),
+                    ("locale", self.locale),
                 ],
             )
             .await
@@ -4555,6 +5300,7 @@ impl TidalClient {
                 cursor.is_some()
             );
             return Ok(HomePageResponse {
+                title: None,
                 tabs,
                 sections: all_sections,
                 cursor,
@@ -4568,6 +5314,7 @@ impl TidalClient {
                 return Err(e);
             }
             return Ok(HomePageResponse {
+                title: None,
                 tabs,
                 sections: all_sections,
                 cursor,
@@ -4611,6 +5358,7 @@ impl TidalClient {
 
         log::debug!("[home v1]: returning {} sections", all_sections.len());
         Ok(HomePageResponse {
+            title: None,
             tabs: vec![],
             sections: all_sections,
             cursor: None,
@@ -4752,15 +5500,24 @@ impl TidalClient {
                     has_more: false,
                     api_path: None,
                     header: None,
+                    module_id: None,
                 });
             }
         }
 
         Ok(HomePageResponse {
+            title: Self::title_text(json).filter(|t| !t.is_empty()),
             tabs,
             sections,
             cursor: None,
         })
+    }
+
+    /// `title`, which v2 sends as a string or as `{"text": "..."}`.
+    fn title_text(json: &Value) -> Option<String> {
+        let title = json.get("title")?;
+        let text = title.as_str().or_else(|| title.get("text")?.as_str())?;
+        Some(text.to_string())
     }
 
     /// Parse a V1 module (from rows/modules format).
@@ -4883,6 +5640,7 @@ impl TidalClient {
             has_more,
             api_path,
             header: None,
+            module_id: None,
         })
     }
 
@@ -4915,15 +5673,7 @@ impl TidalClient {
             .to_string();
 
         // Get title — v2 may use string, object {"text": "..."}, or titleTextInfo
-        let title = section
-            .get("title")
-            .and_then(|t| {
-                t.as_str().map(|s| s.to_string()).or_else(|| {
-                    t.get("text")
-                        .and_then(|tx| tx.as_str())
-                        .map(|s| s.to_string())
-                })
-            })
+        let title = Self::title_text(section)
             .or_else(|| {
                 section
                     .get("titleTextInfo")
@@ -4956,6 +5706,11 @@ impl TidalClient {
             .get("header")
             .filter(|h| h.is_object())
             .map(Self::unwrap_v2_item);
+
+        let module_id = section
+            .get("moduleId")
+            .and_then(|m| m.as_str())
+            .map(|s| s.to_string());
 
         // V2 viewAll is either a string or an object
         let api_path = section
@@ -5036,6 +5791,7 @@ impl TidalClient {
             has_more,
             api_path,
             header,
+            module_id,
         })
     }
 
@@ -5238,7 +5994,7 @@ impl TidalClient {
                     ("mixId", mix_id),
                     ("countryCode", &cc),
                     ("deviceType", "BROWSER"),
-                    ("locale", "en_US"),
+                    ("locale", self.locale),
                 ],
             )
             .await
@@ -5375,7 +6131,7 @@ impl TidalClient {
                 &v2_url,
                 &[
                     ("countryCode", &cc),
-                    ("locale", "en_US"),
+                    ("locale", self.locale),
                     ("deviceType", "BROWSER"),
                     ("platform", "WEB"),
                 ],
@@ -5401,7 +6157,7 @@ impl TidalClient {
                 &[
                     ("countryCode", &cc),
                     ("deviceType", "BROWSER"),
-                    ("locale", "en_US"),
+                    ("locale", self.locale),
                 ],
             )
             .await?;
@@ -5463,7 +6219,7 @@ impl TidalClient {
                 &url,
                 &[
                     ("artistId", &id_str),
-                    ("locale", "en_US"),
+                    ("locale", self.locale),
                     ("countryCode", &cc),
                     ("deviceType", "BROWSER"),
                     ("platform", "WEB"),
@@ -5621,6 +6377,7 @@ impl TidalClient {
                 &[
                     ("albumId", &id_str),
                     ("countryCode", &cc),
+                    ("locale", self.locale),
                     ("deviceType", "BROWSER"),
                 ],
             )
@@ -5648,15 +6405,22 @@ impl TidalClient {
                 &path,
                 &[
                     ("countryCode", &cc),
-                    ("locale", "en_US"),
+                    ("locale", self.locale),
                     ("deviceType", "BROWSER"),
                     ("platform", "WEB"),
                 ],
             )
             .await?
         } else {
-            self.api_get_body(&path, &[("countryCode", &cc), ("deviceType", "BROWSER")])
-                .await?
+            self.api_get_body(
+                &path,
+                &[
+                    ("countryCode", &cc),
+                    ("locale", self.locale),
+                    ("deviceType", "BROWSER"),
+                ],
+            )
+            .await?
         };
         let mut json: Value =
             serde_json::from_str(&body).map_err(|e| SoneError::Parse(e.to_string()))?;
@@ -5669,7 +6433,7 @@ impl TidalClient {
                     &path,
                     &[
                         ("countryCode", &cc),
-                        ("locale", "en_US"),
+                        ("locale", self.locale),
                         ("deviceType", "BROWSER"),
                         ("platform", "WEB"),
                         ("limit", VIEW_ALL_LIMIT),
@@ -5891,9 +6655,17 @@ impl TidalClient {
         artist_id: u64,
         jpeg_bytes: Vec<u8>,
     ) -> Result<(), SoneError> {
+        let artwork_id = self.upload_artwork(&jpeg_bytes).await?;
+        self.set_artwork_relationship(&profile_art_url(artist_id), Some(&artwork_id))
+            .await
+    }
+
+    /// Uploads a square image and waits until it can be attached.
+    /// Returns the artwork id, which is not the image uuid covers are served by.
+    async fn upload_artwork(&self, image_bytes: &[u8]) -> Result<String, SoneError> {
         use base64::Engine;
 
-        let bytes = normalize_square_jpeg(&jpeg_bytes)?;
+        let bytes = normalize_square_jpeg(image_bytes)?;
         let digest = md5::compute(&bytes);
         let hex = format!("{:x}", digest);
         let content_md5 = base64::engine::general_purpose::STANDARD.encode(digest.0);
@@ -5963,28 +6735,30 @@ impl TidalClient {
         // (3) poll GET /artworks/{id}
         self.poll_artwork_ok(&artwork_id).await?;
 
-        // (4) PATCH /artists/{id}/relationships/profileArt
-        let link_body = serde_json::json!({
-            "data": [ { "type": "artworks", "id": artwork_id } ]
-        });
+        Ok(artwork_id)
+    }
+
+    /// Points an artwork relationship at `artwork_id`, or clears it.
+    async fn set_artwork_relationship(
+        &self,
+        url: &str,
+        artwork_id: Option<&str>,
+    ) -> Result<(), SoneError> {
+        let tokens = self.tokens.as_ref().ok_or(SoneError::NotAuthenticated)?;
         let (generation, client) = self.client_at()?;
         let request = client
-            .patch(format!(
-                "{}/artists/{}/relationships/profileArt",
-                TIDAL_OPENAPI_URL, artist_id
-            ))
-            .header("Authorization", &bearer)
+            .patch(url)
+            .header("Authorization", format!("Bearer {}", tokens.access_token))
             .header("Content-Type", "application/vnd.api+json")
             .header("x-tidal-client-version", TIDAL_CLIENT_VERSION)
             .query(&[("countryCode", self.country_code.as_str())])
-            .json(&link_body);
-        let patch = self.dispatch(generation, request).await?;
-        let patch_status = patch.status();
-        let patch_text = patch.text().await.unwrap_or_default();
-        if !patch_status.is_success() {
+            .json(&artwork_relationship_body(artwork_id));
+        let response = self.dispatch(generation, request).await?;
+        let status = response.status();
+        if !status.is_success() {
             return Err(SoneError::Api {
-                status: patch_status.as_u16(),
-                body: patch_text,
+                status: status.as_u16(),
+                body: response.text().await.unwrap_or_default(),
             });
         }
         Ok(())
@@ -6022,33 +6796,40 @@ impl TidalClient {
                 }
             }
         }
-        Err(SoneError::Parse("artwork processing timed out".into()))
+        Err(SoneError::user("profile.pictureTimedOut"))
     }
 
     pub async fn delete_profile_picture(&self, artist_id: u64) -> Result<(), SoneError> {
-        let tokens = self.tokens.as_ref().ok_or(SoneError::NotAuthenticated)?;
-        let body = serde_json::json!({ "data": [] });
-        let (generation, client) = self.client_at()?;
-        let request = client
-            .patch(format!(
-                "{}/artists/{}/relationships/profileArt",
-                TIDAL_OPENAPI_URL, artist_id
-            ))
-            .header("Authorization", format!("Bearer {}", tokens.access_token))
-            .header("Content-Type", "application/vnd.api+json")
-            .header("x-tidal-client-version", TIDAL_CLIENT_VERSION)
-            .query(&[("countryCode", self.country_code.as_str())])
-            .json(&body);
-        let response = self.dispatch(generation, request).await?;
-        let status = response.status();
-        let body_text = response.text().await.unwrap_or_default();
-        if !status.is_success() {
-            return Err(SoneError::Api {
-                status: status.as_u16(),
-                body: body_text,
-            });
-        }
-        Ok(())
+        self.set_artwork_relationship(&profile_art_url(artist_id), None)
+            .await
+    }
+
+    /// Uploads and attaches a playlist cover, or goes back to the automatic one.
+    pub async fn set_playlist_cover(
+        &self,
+        playlist_id: &str,
+        image: Option<&[u8]>,
+    ) -> Result<(), SoneError> {
+        let artwork_id = match image {
+            Some(bytes) => Some(self.upload_artwork(bytes).await?),
+            None => None,
+        };
+        self.set_artwork_relationship(&playlist_cover_url(playlist_id), artwork_id.as_deref())
+            .await
+    }
+
+    pub async fn playlist_has_custom_cover(
+        &mut self,
+        playlist_id: &str,
+    ) -> Result<bool, SoneError> {
+        let cc = self.country_code.clone();
+        let body = self
+            .api_get_body(
+                &playlist_cover_url(playlist_id),
+                &[("countryCode", &cc), ("include", "coverArt")],
+            )
+            .await?;
+        has_custom_cover(&body)
     }
 
     /// Fetch the activity feed. `user_id` comes from the caller — `self.tokens`
@@ -6386,6 +7167,35 @@ fn build_external_links_body(artist_id: u64, links: &[ExternalLink]) -> Value {
     })
 }
 
+fn profile_art_url(artist_id: u64) -> String {
+    format!("{TIDAL_OPENAPI_URL}/artists/{artist_id}/relationships/profileArt")
+}
+
+fn playlist_cover_url(playlist_id: &str) -> String {
+    format!("{TIDAL_OPENAPI_URL}/playlists/{playlist_id}/relationships/coverArt")
+}
+
+fn artwork_relationship_body(artwork_id: Option<&str>) -> Value {
+    let data: Vec<Value> = artwork_id
+        .map(|id| serde_json::json!({ "type": "artworks", "id": id }))
+        .into_iter()
+        .collect();
+    serde_json::json!({ "data": data })
+}
+
+/// Only uploaded covers carry a `sourceFile`; automatic ones don't.
+fn has_custom_cover(body: &str) -> Result<bool, SoneError> {
+    let json: Value = serde_json::from_str(body).map_err(|e| SoneError::Parse(e.to_string()))?;
+    Ok(json
+        .get("included")
+        .and_then(|i| i.as_array())
+        .is_some_and(|included| {
+            included
+                .iter()
+                .any(|a| a.pointer("/attributes/sourceFile").is_some_and(|f| !f.is_null()))
+        }))
+}
+
 #[derive(Debug)]
 enum ArtworkPollOutcome {
     Ok,
@@ -6579,6 +7389,41 @@ mod home_tab_tests {
     }
 
     #[test]
+    fn playlist_item_removal_body_names_the_entry() {
+        let entry = super::PlaylistEntryRef {
+            track_id: 7,
+            item_id: "abb75ff9-951f-4d14-b6f2-ae1264c5c8e1".to_string(),
+            item_type: Some("track".to_string()),
+            index: None,
+            added_at: None,
+        };
+        assert_eq!(
+            super::playlist_item_removal_body(&entry),
+            json!({ "data": [{
+                "id": "7",
+                "type": "tracks",
+                "meta": { "itemId": "abb75ff9-951f-4d14-b6f2-ae1264c5c8e1" }
+            }] })
+        );
+        let video = super::PlaylistEntryRef {
+            item_type: Some("video".to_string()),
+            ..entry
+        };
+        let body = super::playlist_item_removal_body(&video);
+        assert_eq!(body["data"][0]["type"], "videos");
+    }
+
+    #[test]
+    fn parse_playlist_items_keeps_the_entry_id() {
+        let items = vec![json!({
+            "type": "track",
+            "item": { "id": 7, "title": "T", "duration": 1, "itemUuid": "u-1", "index": 100000 }
+        })];
+        let out = super::parse_playlist_items(items).expect("parses");
+        assert_eq!(out[0].item_uuid.as_deref(), Some("u-1"));
+    }
+
+    #[test]
     fn parse_v1_module_skips_featured_promotions() {
         let module = serde_json::json!({
             "type": "FEATURED_PROMOTIONS",
@@ -6672,6 +7517,604 @@ mod home_tab_tests {
 
         let plain = json!({ "type": "HORIZONTAL_LIST", "title": "Row", "items": [] });
         assert!(TidalClient::parse_v2_section(&plain).unwrap().header.is_none());
+    }
+
+    #[test]
+    fn v2_section_keeps_module_id() {
+        let section = json!({
+            "type": "HORIZONTAL_LIST",
+            "moduleId": "CONTINUE_LISTEN_TO",
+            "title": "Ostatnio odtwarzane",
+            "items": [{ "type": "ALBUM", "data": { "id": 8, "title": "Album" } }]
+        });
+        let sec = TidalClient::parse_v2_section(&section).expect("section parses");
+        assert_eq!(sec.module_id.as_deref(), Some("CONTINUE_LISTEN_TO"));
+        assert_eq!(
+            serde_json::to_value(&sec).unwrap()["moduleId"],
+            "CONTINUE_LISTEN_TO"
+        );
+    }
+
+    #[test]
+    fn saved_section_without_module_id_still_loads() {
+        let sec: super::HomePageSection = serde_json::from_value(json!({
+            "title": "Recently played",
+            "sectionType": "COMPACT_GRID_CARD",
+            "items": []
+        }))
+        .expect("section loads");
+        assert_eq!(sec.module_id, None);
+    }
+
+    fn entry_ref(track_id: u64, item_id: &str, index: Option<u32>) -> super::PlaylistEntryRef {
+        super::PlaylistEntryRef {
+            track_id,
+            item_id: item_id.to_string(),
+            item_type: None,
+            index,
+            added_at: None,
+        }
+    }
+
+    fn removed(track_id: u64, index: u32) -> super::RemovedEntry {
+        super::RemovedEntry {
+            track_id,
+            item_type: None,
+            added_at: None,
+            index,
+        }
+    }
+
+    fn ids(v: &[&str]) -> Vec<String> {
+        v.iter().map(|s| s.to_string()).collect()
+    }
+
+    type PlanView<'a> = Vec<(Option<&'a str>, Vec<(u64, u32)>)>;
+
+    fn plan_ids(plan: &[(Option<String>, Vec<super::RemovedEntry>)]) -> PlanView<'_> {
+        plan.iter()
+            .map(|(pos, group)| {
+                (
+                    pos.as_deref(),
+                    group.iter().map(|e| (e.track_id, e.index)).collect(),
+                )
+            })
+            .collect()
+    }
+
+    fn cur(v: &[&str]) -> Vec<Option<String>> {
+        v.iter().map(|s| Some(s.to_string())).collect()
+    }
+
+    #[derive(Default)]
+    struct StubPlaylist {
+        entries: Vec<Value>,
+        fail_delete_call: Option<usize>,
+        fail_insert_call: Option<usize>,
+        fail_move_call: Option<usize>,
+        log: std::sync::Mutex<Vec<String>>,
+        deleted: std::sync::Mutex<Vec<Vec<String>>>,
+        inserted: std::sync::Mutex<Vec<(Option<String>, Vec<u64>)>>,
+        moved: std::sync::Mutex<Vec<(Option<String>, Vec<String>)>>,
+    }
+
+    impl StubPlaylist {
+        fn with_entries(n: usize) -> Self {
+            let entries = (0..n)
+                .map(|i| {
+                    json!({ "type": "track", "item": {
+                        "id": 1000 + i, "title": "T", "duration": 1,
+                        "itemUuid": format!("u{}", i),
+                        "dateAdded": "2024-05-01T10:00:00.000+0000"
+                    }})
+                })
+                .collect();
+            StubPlaylist {
+                entries,
+                ..Default::default()
+            }
+        }
+
+        fn calls(&self, prefix: &str) -> usize {
+            let log = self.log.lock().unwrap();
+            log.iter().filter(|l| l.starts_with(prefix)).count()
+        }
+    }
+
+    fn rate_limited() -> SoneError {
+        SoneError::Api {
+            status: 429,
+            body: String::new(),
+        }
+    }
+
+    impl super::PlaylistItemsApi for StubPlaylist {
+        async fn page(
+            &self,
+            offset: u32,
+            limit: u32,
+        ) -> Result<super::PlaylistSlotsPage, SoneError> {
+            self.log.lock().unwrap().push(format!("page {}", offset));
+            let start = (offset as usize).min(self.entries.len());
+            let end = (start + limit as usize).min(self.entries.len());
+            Ok(super::PlaylistSlotsPage {
+                slots: super::playlist_slots(&self.entries[start..end]),
+                total: self.entries.len() as u32,
+            })
+        }
+
+        async fn delete(&self, entries: &[super::PlaylistEntryRef]) -> Result<(), SoneError> {
+            self.log
+                .lock()
+                .unwrap()
+                .push(format!("delete {}", entries.len()));
+            if self.fail_delete_call == Some(self.calls("delete")) {
+                return Err(rate_limited());
+            }
+            self.deleted
+                .lock()
+                .unwrap()
+                .push(entries.iter().map(|e| e.item_id.clone()).collect());
+            Ok(())
+        }
+
+        async fn insert(
+            &self,
+            items: &[super::RemovedEntry],
+            position_before: Option<&str>,
+        ) -> Result<(), SoneError> {
+            self.log
+                .lock()
+                .unwrap()
+                .push(format!("insert {}", items.len()));
+            if self.fail_insert_call == Some(self.calls("insert")) {
+                return Err(rate_limited());
+            }
+            self.inserted.lock().unwrap().push((
+                position_before.map(str::to_string),
+                items.iter().map(|e| e.track_id).collect(),
+            ));
+            Ok(())
+        }
+
+        async fn move_items(
+            &self,
+            entries: &[super::PlaylistEntryRef],
+            position_before: Option<&str>,
+        ) -> Result<(), SoneError> {
+            self.log
+                .lock()
+                .unwrap()
+                .push(format!("move {}", entries.len()));
+            if self.fail_move_call == Some(self.calls("move")) {
+                return Err(rate_limited());
+            }
+            self.moved.lock().unwrap().push((
+                position_before.map(str::to_string),
+                entries.iter().map(|e| e.item_id.clone()).collect(),
+            ));
+            Ok(())
+        }
+    }
+
+    fn move_step(item_ids: &[&str], before: Option<&str>) -> super::PlaylistMoveStep {
+        super::PlaylistMoveStep {
+            entries: item_ids
+                .iter()
+                .enumerate()
+                .map(|(i, id)| entry_ref(i as u64 + 1, id, None))
+                .collect(),
+            position_before: before.map(str::to_string),
+        }
+    }
+
+    #[test]
+    fn playlist_items_move_body_targets_entry() {
+        let mut video = entry_ref(2, "b", None);
+        video.item_type = Some("video".to_string());
+        let body = super::playlist_items_move_body(&[entry_ref(1, "a", None), video], Some("x"));
+        assert_eq!(
+            body,
+            json!({
+                "data": [
+                    { "id": "1", "type": "tracks", "meta": { "itemId": "a" } },
+                    { "id": "2", "type": "videos", "meta": { "itemId": "b" } }
+                ],
+                "meta": { "positionBefore": "x" }
+            })
+        );
+    }
+
+    #[test]
+    fn playlist_items_move_body_to_end_has_no_meta() {
+        let body = super::playlist_items_move_body(&[entry_ref(1, "a", None)], None);
+        assert!(body.get("meta").is_none());
+        assert_eq!(body["data"][0]["meta"]["itemId"], "a");
+    }
+
+    #[tokio::test]
+    async fn move_splits_into_chunks_of_20_before_the_same_target() {
+        let stub = StubPlaylist::default();
+        let names: Vec<String> = (0..45).map(|i| format!("m{}", i)).collect();
+        let refs: Vec<&str> = names.iter().map(String::as_str).collect();
+        let outcome = super::move_entries_via(&stub, &[move_step(&refs, Some("t"))]).await;
+        assert_eq!(outcome.moved, 45);
+        assert!(outcome.error.is_none());
+        let moved = stub.moved.lock().unwrap().clone();
+        let sizes: Vec<usize> = moved.iter().map(|(_, ids)| ids.len()).collect();
+        assert_eq!(sizes, [20, 20, 5]);
+        assert!(moved.iter().all(|(pos, _)| pos.as_deref() == Some("t")));
+        let order: Vec<String> = moved.into_iter().flat_map(|(_, ids)| ids).collect();
+        assert_eq!(order, names);
+    }
+
+    #[tokio::test]
+    async fn move_runs_steps_in_order() {
+        let stub = StubPlaylist::default();
+        let steps = [
+            move_step(&["a1", "a2"], Some("t1")),
+            move_step(&["b1"], None),
+        ];
+        let outcome = super::move_entries_via(&stub, &steps).await;
+        assert_eq!(outcome.moved, 3);
+        assert!(outcome.error.is_none());
+        assert_eq!(
+            *stub.moved.lock().unwrap(),
+            vec![
+                (Some("t1".to_string()), ids(&["a1", "a2"])),
+                (None, ids(&["b1"])),
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn move_drops_repeated_entry_ids() {
+        let stub = StubPlaylist::default();
+        let steps = [
+            move_step(&["a", "b", "a"], Some("t1")),
+            move_step(&["b", "c"], None),
+        ];
+        let outcome = super::move_entries_via(&stub, &steps).await;
+        assert_eq!(outcome.moved, 3);
+        assert_eq!(
+            *stub.moved.lock().unwrap(),
+            vec![
+                (Some("t1".to_string()), ids(&["a", "b"])),
+                (None, ids(&["c"])),
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn move_refuses_target_inside_moved_set() {
+        let stub = StubPlaylist::default();
+        let steps = [
+            move_step(&["a"], Some("t")),
+            move_step(&["b", "c"], Some("c")),
+        ];
+        let outcome = super::move_entries_via(&stub, &steps).await;
+        assert_eq!(outcome.moved, 0);
+        assert!(outcome.error.is_some());
+        assert!(stub.log.lock().unwrap().is_empty(), "nothing may be sent");
+    }
+
+    #[tokio::test]
+    async fn move_stops_at_first_failed_chunk() {
+        let stub = StubPlaylist {
+            fail_move_call: Some(2),
+            ..Default::default()
+        };
+        let names: Vec<String> = (0..45).map(|i| format!("m{}", i)).collect();
+        let refs: Vec<&str> = names.iter().map(String::as_str).collect();
+        let outcome = super::move_entries_via(&stub, &[move_step(&refs, Some("t"))]).await;
+        assert_eq!(outcome.moved, 20);
+        assert!(outcome.error.is_some());
+        assert_eq!(
+            *stub.log.lock().unwrap(),
+            ["move 20", "move 20"],
+            "chunk 3 must never be sent"
+        );
+    }
+
+    #[test]
+    fn removal_body_lists_every_entry() {
+        let mut video = entry_ref(2, "i2", None);
+        video.item_type = Some("video".to_string());
+        let refs = vec![entry_ref(1, "i1", None), entry_ref(3, "i3", None), video];
+        let body = super::playlist_items_removal_body(&[
+            refs[0].clone(),
+            refs[1].clone(),
+            refs[2].clone(),
+        ]);
+        let data = body["data"].as_array().unwrap();
+        assert_eq!(data.len(), 3);
+        let types: Vec<&str> = data.iter().map(|d| d["type"].as_str().unwrap()).collect();
+        assert_eq!(types, ["tracks", "tracks", "videos"]);
+        for (d, r) in data.iter().zip(&refs) {
+            assert_eq!(d["meta"]["itemId"], r.item_id.as_str());
+            assert_eq!(d["id"], r.track_id.to_string());
+        }
+    }
+
+    #[test]
+    fn insert_body_carries_position_and_dates() {
+        let mut dated = removed(5, 0);
+        dated.added_at = Some("2024-05-01T10:00:00.000+0000".to_string());
+        let mut video = removed(6, 1);
+        video.item_type = Some("video".to_string());
+        let body = super::playlist_items_insert_body(&[dated, video], Some("before-id"));
+        assert_eq!(body["meta"]["positionBefore"], "before-id");
+        assert_eq!(body["meta"]["onDuplicates"], "ADD");
+        assert_eq!(body["data"][0]["id"], "5");
+        assert_eq!(body["data"][0]["type"], "tracks");
+        assert_eq!(
+            body["data"][0]["meta"]["addedAt"],
+            "2024-05-01T10:00:00.000+00:00"
+        );
+        assert_eq!(body["data"][1]["type"], "videos");
+        assert!(body["data"][1]
+            .get("meta")
+            .and_then(|m| m.get("addedAt"))
+            .is_none());
+
+        let mut garbage = removed(7, 0);
+        garbage.added_at = Some("last tuesday".to_string());
+        let body = super::playlist_items_insert_body(&[garbage], None);
+        assert!(body["meta"].get("positionBefore").is_none());
+        assert_eq!(body["meta"]["onDuplicates"], "ADD");
+        assert!(body["data"][0]
+            .get("meta")
+            .and_then(|m| m.get("addedAt"))
+            .is_none());
+
+        let mut zulu = removed(8, 0);
+        zulu.added_at = Some("2024-05-01T10:00:00Z".to_string());
+        let body = super::playlist_items_insert_body(&[zulu], None);
+        assert_eq!(body["data"][0]["meta"]["addedAt"], "2024-05-01T10:00:00Z");
+    }
+
+    #[test]
+    fn restore_plan_reinserts_at_original_indices() {
+        // original [x, a, y, z, b, c]
+        let gone = vec![removed(30, 3), removed(10, 0), removed(20, 2)];
+        let plan = super::plan_restore(&gone, &cur(&["a", "b", "c"]));
+        assert_eq!(
+            plan_ids(&plan),
+            vec![
+                (Some("a"), vec![(10, 0)]),
+                (Some("b"), vec![(20, 2), (30, 3)]),
+            ]
+        );
+    }
+
+    #[test]
+    fn restore_plan_appends_past_the_end() {
+        // original [a, b, x, y]
+        let gone = vec![removed(10, 2), removed(20, 3)];
+        let plan = super::plan_restore(&gone, &cur(&["a", "b"]));
+        assert_eq!(plan_ids(&plan), vec![(None, vec![(10, 2), (20, 3)])]);
+    }
+
+    #[test]
+    fn chunks_of_fifty() {
+        let items: Vec<u32> = (0..120).collect();
+        let sizes: Vec<usize> = super::chunked(&items, 50).map(|c| c.len()).collect();
+        assert_eq!(sizes, [50, 50, 20]);
+    }
+
+    #[tokio::test]
+    async fn repeated_entries_are_sent_once() {
+        let stub = StubPlaylist::default();
+        let refs = vec![
+            entry_ref(1, "e1", Some(0)),
+            entry_ref(2, "e2", Some(1)),
+            entry_ref(1, "e1", Some(0)),
+        ];
+        let outcome = super::remove_entries_via(&stub, &refs).await;
+        assert!(outcome.error.is_none());
+        assert_eq!(outcome.removed.len(), 2);
+        assert_eq!(*stub.deleted.lock().unwrap(), vec![ids(&["e1", "e2"])]);
+    }
+
+    #[tokio::test]
+    async fn two_copies_of_one_song_stay_distinct() {
+        let refs = vec![
+            entry_ref(9, "copy-1", Some(0)),
+            entry_ref(9, "copy-2", Some(4)),
+        ];
+        let body = super::playlist_items_removal_body(&refs);
+        let data = body["data"].as_array().unwrap();
+        assert_eq!(data.len(), 2);
+        assert_eq!(data[0]["id"], "9");
+        assert_eq!(data[1]["id"], "9");
+        assert_eq!(data[0]["meta"]["itemId"], "copy-1");
+        assert_eq!(data[1]["meta"]["itemId"], "copy-2");
+
+        let stub = StubPlaylist::default();
+        let outcome = super::remove_entries_via(&stub, &refs).await;
+        let idx: Vec<u32> = outcome.removed.iter().map(|r| r.index).collect();
+        assert_eq!(idx, [0, 4]);
+        assert_eq!(
+            *stub.deleted.lock().unwrap(),
+            vec![ids(&["copy-1", "copy-2"])]
+        );
+    }
+
+    #[test]
+    fn restore_plan_puts_each_copy_back_in_its_own_place() {
+        // original [s, a, s, b]
+        let gone = vec![removed(7, 2), removed(7, 0)];
+        let plan = super::plan_restore(&gone, &cur(&["a", "b"]));
+        assert_eq!(
+            plan_ids(&plan),
+            vec![(Some("a"), vec![(7, 0)]), (Some("b"), vec![(7, 2)])]
+        );
+    }
+
+    #[tokio::test]
+    async fn partial_failure_reports_what_landed() {
+        let stub = StubPlaylist {
+            fail_delete_call: Some(2),
+            ..Default::default()
+        };
+        let refs: Vec<_> = (0..120)
+            .map(|i| entry_ref(i, &format!("u{}", i), Some(i as u32)))
+            .collect();
+        let outcome = super::remove_entries_via(&stub, &refs).await;
+        assert_eq!(outcome.removed.len(), 50);
+        assert!(outcome.error.is_some());
+        let log = stub.log.lock().unwrap().clone();
+        assert_eq!(
+            log,
+            ["delete 50", "delete 50"],
+            "chunk 3 must never be sent"
+        );
+    }
+
+    #[tokio::test]
+    async fn indices_come_from_one_snapshot() {
+        let stub = StubPlaylist::with_entries(150);
+        let refs = vec![entry_ref(1120, "u120", None), entry_ref(1010, "u10", None)];
+        let outcome = super::remove_entries_via(&stub, &refs).await;
+        assert!(outcome.error.is_none());
+        assert_eq!(
+            *stub.log.lock().unwrap(),
+            ["page 0", "page 100", "delete 2"],
+            "all pages are fetched before the first delete"
+        );
+        let got: Vec<(u64, u32)> = outcome
+            .removed
+            .iter()
+            .map(|r| (r.track_id, r.index))
+            .collect();
+        assert_eq!(got, [(1120, 120), (1010, 10)]);
+        assert_eq!(
+            outcome.removed[0].added_at.as_deref(),
+            Some("2024-05-01T10:00:00.000+0000")
+        );
+
+        // Stops paging once every entry is found; unknown entries are dropped.
+        let stub = StubPlaylist::with_entries(150);
+        let refs = vec![entry_ref(1005, "u5", None), entry_ref(1, "gone", Some(3))];
+        let outcome = super::remove_entries_via(&stub, &refs).await;
+        assert_eq!(*stub.log.lock().unwrap(), ["page 0", "delete 2"]);
+        assert_eq!(outcome.removed.len(), 2);
+
+        let stub = StubPlaylist::with_entries(150);
+        let refs = vec![entry_ref(1, "missing", None), entry_ref(1005, "u5", None)];
+        let outcome = super::remove_entries_via(&stub, &refs).await;
+        assert_eq!(
+            *stub.log.lock().unwrap(),
+            ["page 0", "page 100", "delete 1"]
+        );
+        assert_eq!(outcome.removed.len(), 1);
+        assert_eq!(outcome.removed[0].track_id, 1005);
+        assert_eq!(outcome.skipped, 1);
+    }
+
+    #[tokio::test]
+    async fn restore_posts_each_group_before_its_neighbour() {
+        // original [u0, x, u1, y, z, u2..]; current has x, y, z removed.
+        let stub = StubPlaylist::with_entries(5);
+        let gone = vec![
+            removed(10, 1),
+            removed(20, 3),
+            removed(30, 4),
+            removed(40, 9),
+        ];
+        let outcome = super::restore_entries_via(&stub, &gone).await;
+        assert!(outcome.error.is_none());
+        assert_eq!(outcome.restored, 4);
+        assert_eq!(
+            *stub.inserted.lock().unwrap(),
+            vec![
+                (Some("u1".to_string()), vec![10]),
+                (Some("u2".to_string()), vec![20, 30]),
+                (None, vec![40]),
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn entries_without_an_item_keep_their_place() {
+        // Entry 50 comes back without `item`; later positions must not shift
+        // and the next page must start at the raw offset.
+        let mut stub = StubPlaylist::with_entries(150);
+        stub.entries[50] = json!({ "type": "track" });
+        let refs = vec![entry_ref(1120, "u120", None), entry_ref(1, "u-none", None)];
+        let outcome = super::remove_entries_via(&stub, &refs).await;
+        assert_eq!(
+            *stub.log.lock().unwrap(),
+            ["page 0", "page 100", "delete 1"]
+        );
+        let got: Vec<(u64, u32)> = outcome
+            .removed
+            .iter()
+            .map(|r| (r.track_id, r.index))
+            .collect();
+        assert_eq!(got, [(1120, 120)]);
+        assert_eq!(outcome.skipped, 1);
+
+        // Restore counts the item-less entry too: index 52 goes before u52.
+        let mut stub = StubPlaylist::with_entries(60);
+        stub.entries[50] = json!({ "type": "track" });
+        let outcome = super::restore_entries_via(&stub, &[removed(7, 52)]).await;
+        assert_eq!(outcome.restored, 1);
+        assert_eq!(
+            *stub.inserted.lock().unwrap(),
+            vec![(Some("u52".to_string()), vec![7])]
+        );
+    }
+
+    #[test]
+    fn restore_plan_keeps_unknown_entries_in_place() {
+        let current = vec![Some("a".to_string()), None, Some("b".to_string())];
+        let plan = super::plan_restore(&[removed(7, 2)], &current);
+        assert_eq!(plan_ids(&plan), vec![(Some("b"), vec![(7, 2)])]);
+    }
+
+    #[tokio::test]
+    async fn restore_failing_midway_reports_what_landed() {
+        // original [x, a, y, b, z, c] -> current [a, b, c]: three groups.
+        let mut stub = StubPlaylist::with_entries(3);
+        stub.fail_insert_call = Some(2);
+        let gone = vec![removed(10, 0), removed(20, 2), removed(30, 4)];
+        let outcome = super::restore_entries_via(&stub, &gone).await;
+        assert_eq!(outcome.restored, 1);
+        assert!(outcome.error.is_some());
+        assert_eq!(stub.calls("insert"), 2, "group 3 must never be sent");
+        assert_eq!(
+            *stub.inserted.lock().unwrap(),
+            vec![(Some("u0".to_string()), vec![10])]
+        );
+    }
+
+    #[tokio::test]
+    async fn empty_input_sends_nothing() {
+        let stub = StubPlaylist::with_entries(3);
+        let outcome = super::remove_entries_via(&stub, &[]).await;
+        assert!(outcome.removed.is_empty());
+        assert_eq!(outcome.skipped, 0);
+        assert!(outcome.error.is_none());
+        let outcome = super::restore_entries_via(&stub, &[]).await;
+        assert_eq!(outcome.restored, 0);
+        assert!(outcome.error.is_none());
+        assert!(stub.log.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn large_restore_group_is_chunked_in_order() {
+        // 120 entries that all sat before u0.
+        let stub = StubPlaylist::with_entries(1);
+        let gone: Vec<_> = (0..120).map(|i| removed(i as u64, i)).collect();
+        let outcome = super::restore_entries_via(&stub, &gone).await;
+        assert_eq!(outcome.restored, 120);
+        let inserted = stub.inserted.lock().unwrap().clone();
+        let sizes: Vec<usize> = inserted.iter().map(|(_, ids)| ids.len()).collect();
+        assert_eq!(sizes, [50, 50, 20]);
+        assert!(inserted.iter().all(|(pos, _)| pos.as_deref() == Some("u0")));
+        let order: Vec<u64> = inserted.into_iter().flat_map(|(_, ids)| ids).collect();
+        assert_eq!(order, (0..120).collect::<Vec<u64>>());
     }
 }
 
@@ -6935,6 +8378,27 @@ mod profile_upload_tests {
         assert!(decoded.width() <= 1280);
         // JPEG SOI marker
         assert_eq!(&out[0..2], &[0xFF, 0xD8]);
+    }
+
+    #[test]
+    fn artwork_relationship_body_sets_or_clears() {
+        assert_eq!(
+            artwork_relationship_body(Some("art-1")),
+            json!({ "data": [{ "type": "artworks", "id": "art-1" }] })
+        );
+        assert_eq!(artwork_relationship_body(None), json!({ "data": [] }));
+    }
+
+    #[test]
+    fn only_uploaded_covers_count_as_custom() {
+        let body = |attributes: Value| {
+            json!({ "data": [], "included": [{ "type": "artworks", "attributes": attributes }] })
+                .to_string()
+        };
+        let uploaded = body(json!({ "files": [], "sourceFile": { "size": 1 } }));
+        assert!(has_custom_cover(&uploaded).unwrap());
+        assert!(!has_custom_cover(&body(json!({ "files": [] }))).unwrap());
+        assert!(!has_custom_cover(r#"{"data":[]}"#).unwrap());
     }
 
     #[test]
@@ -7571,6 +9035,22 @@ mod view_all_tests {
         assert!(!TidalClient::has_no_items(&full));
         assert!(!TidalClient::has_no_items(&serde_json::json!({"rows": []})));
     }
+
+    #[test]
+    fn a_page_keeps_its_own_title() {
+        let title = |json| TidalClient::parse_page_response(&json).unwrap().title;
+        let items = serde_json::json!([{ "type": "ALBUM", "data": { "id": 8 } }]);
+        assert_eq!(
+            title(serde_json::json!({ "title": "Nowe albumy", "items": items.clone() })).as_deref(),
+            Some("Nowe albumy")
+        );
+        assert_eq!(
+            title(serde_json::json!({ "title": { "text": "Pop" }, "rows": [] })).as_deref(),
+            Some("Pop")
+        );
+        assert_eq!(title(serde_json::json!({ "title": "", "items": items.clone() })), None);
+        assert_eq!(title(serde_json::json!({ "items": items })), None);
+    }
 }
 
 #[cfg(test)]
@@ -7620,5 +9100,119 @@ mod search_fallback_tests {
         let e = tc.search("x", 5).await.unwrap_err();
         assert!(e.is_network(), "{e}");
         assert_eq!(dials.load(Ordering::SeqCst), 1);
+    }
+}
+
+#[cfg(test)]
+mod browse_session_tests {
+    use super::*;
+    use crate::proxy_http::ProxiedHttp;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    fn tokens(access: &str) -> AuthTokens {
+        AuthTokens {
+            access_token: access.into(),
+            refresh_token: "r".into(),
+            expires_in: 3600,
+            token_type: "Bearer".into(),
+            user_id: Some(7),
+        }
+    }
+
+    fn signed_in() -> TidalClient {
+        let mut tc = TidalClient::new(ProxiedHttp::blocked("test"));
+        tc.tokens = Some(tokens("a"));
+        tc
+    }
+
+    #[test]
+    fn a_confirmed_session_opens_the_slot() {
+        let mut tc = signed_in();
+        tc.adopt_session(7, Some("GB".into()));
+        let s = tc.browse_slot().get().unwrap();
+        assert_eq!(s.user_id, 7);
+        assert_eq!(s.access_token, "a");
+        assert_eq!(s.country_code, "GB");
+        assert_eq!(tc.country_code, "GB");
+    }
+
+    #[test]
+    fn a_session_without_a_country_does_not_open_the_slot() {
+        for country in [None, Some(String::new())] {
+            let mut tc = signed_in();
+            tc.adopt_session(7, country);
+            assert!(tc.browse_slot().get().is_none());
+            assert_eq!(tc.country_code, "US");
+        }
+    }
+
+    #[test]
+    fn starting_a_login_closes_the_slot() {
+        let mut tc = signed_in();
+        tc.adopt_session(7, Some("GB".into()));
+        tc.set_credentials("id", "");
+        assert!(tc.browse_slot().get().is_none());
+    }
+
+    #[test]
+    fn a_refresh_updates_the_slot_and_is_saved() {
+        let saved = Arc::new(AtomicUsize::new(0));
+        let mut tc = signed_in();
+        let counter = saved.clone();
+        tc.set_token_persist(Arc::new(move |_| {
+            counter.fetch_add(1, Ordering::SeqCst);
+        }));
+        tc.adopt_session(7, Some("GB".into()));
+        tc.adopt_refreshed(tokens("b"));
+        assert_eq!(tc.browse_slot().get().unwrap().access_token, "b");
+        assert_eq!(tc.tokens.as_ref().unwrap().access_token, "b");
+        assert_eq!(saved.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn signing_out_closes_the_slot() {
+        let mut tc = signed_in();
+        tc.adopt_session(7, Some("GB".into()));
+        tc.end_session();
+        assert!(tc.browse_slot().get().is_none());
+        assert!(tc.tokens.is_none());
+        assert_eq!(tc.country_code, "US");
+    }
+}
+
+#[cfg(test)]
+mod auth_reply_tests {
+    use super::*;
+
+    fn message(body: &str) -> String {
+        parse_auth_reply::<AuthTokens>(body).unwrap_err().to_string()
+    }
+
+    #[test]
+    fn unreadable_replies_never_show_the_tokens() {
+        for body in [
+            r#"{"access_token":"SECRET","expires_in":1,"token_type":"Bearer"}"#,
+            r#"{"access_token":"a","refresh_token":"b","expires_in":"SECRET","token_type":"Bearer"}"#,
+            r#""SECRET""#,
+            r#"{"access_token":"SECRET"#,
+            "SECRET",
+        ] {
+            let shown = message(body);
+            assert!(!shown.contains("SECRET"), "{shown}");
+        }
+    }
+
+    #[test]
+    fn a_missing_field_is_named() {
+        assert_eq!(
+            message(r#"{"access_token":"a","expires_in":1,"token_type":"Bearer"}"#),
+            "Parse error: missing field `refresh_token` at line 1 column 57"
+        );
+    }
+
+    #[test]
+    fn a_readable_reply_is_returned() {
+        let body = r#"{"access_token":"a","refresh_token":"b","expires_in":1,"token_type":"Bearer"}"#;
+        assert_eq!(parse_auth_reply::<AuthTokens>(body).unwrap().refresh_token, "b");
     }
 }

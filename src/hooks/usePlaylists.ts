@@ -6,16 +6,61 @@ import {
   deletedPlaylistIdsAtom,
   addedToFolderAtom,
   updatedPlaylistsAtom,
+  allPlaylistsAtom,
 } from "../atoms/playlists";
 import { authTokensAtom } from "../atoms/auth";
 import {
   invalidateCache,
   getPlaylistFolders,
   normalizePlaylistFolders,
+  setPlaylistCover,
 } from "../api/tidal";
-import type { Playlist, PlaylistOrFolder } from "../types";
+import type { Playlist, PlaylistOrFolder, Track } from "../types";
+import { queuePlaylistEdit } from "../lib/playlistEdits";
 
 export type OnDupes = "FAIL" | "SKIP" | "ADD";
+
+/** A removed playlist entry, as much as is needed to put it back. */
+export interface RemovedEntry {
+  trackId: number;
+  itemType?: string | null;
+  addedAt?: string | null;
+  index: number;
+}
+
+interface RemoveOutcome {
+  removed: RemovedEntry[];
+  skipped: number;
+  error: unknown;
+}
+
+interface RestoreOutcome {
+  restored: number;
+  error: unknown;
+}
+
+interface MoveOutcome {
+  moved: number;
+  error: unknown;
+}
+
+/** Entries to move together, in order, before the entry `before` (an
+ *  itemUuid) or to the end when null. */
+interface PlaylistMoveStep {
+  tracks: Track[];
+  before: string | null;
+}
+
+/** A bulk playlist edit that failed; `removed` is what landed before it did.
+ *  `cause` is the raw SoneError — never render it directly. */
+export class PlaylistEditError extends Error {
+  constructor(
+    readonly removed: RemovedEntry[],
+    readonly cause: unknown,
+  ) {
+    super("Playlist edit failed");
+  }
+}
 
 /** Playlists last added to, newest first; "Add to playlist" lists them
  *  first (desktop and TV). */
@@ -44,6 +89,7 @@ export function usePlaylists() {
   const setDeletedPlaylistIds = useSetAtom(deletedPlaylistIdsAtom);
   const setAddedToFolder = useSetAtom(addedToFolderAtom);
   const setUpdatedPlaylists = useSetAtom(updatedPlaylistsAtom);
+  const setAllPlaylists = useSetAtom(allPlaylistsAtom);
   const authTokens = useAtomValue(authTokensAtom);
 
   const createPlaylist = useCallback(
@@ -78,12 +124,20 @@ export function usePlaylists() {
       accessType: string,
     ): Promise<Playlist> => {
       try {
-        const updated = await invoke<Playlist>("update_playlist", {
+        // Behind the playlist's other writes; its tracks stay as they are.
+        let updated!: Playlist;
+        await queuePlaylistEdit(
           playlistId,
-          title,
-          description,
-          accessType,
-        });
+          async () => {
+            updated = await invoke<Playlist>("update_playlist", {
+              playlistId,
+              title,
+              description,
+              accessType,
+            });
+          },
+          { details: true },
+        );
         // Merge only defined fields from the response to avoid overwriting
         // existing data (image, numberOfTracks) with undefined from 204 response
         const merged = { ...updated };
@@ -98,7 +152,7 @@ export function usePlaylists() {
         // Update optimistic sidebar atom so infinite-scroll items reflect the change
         setUpdatedPlaylists((prev) => {
           const next = new Map(prev);
-          next.set(playlistId, { title, description });
+          next.set(playlistId, { ...next.get(playlistId), title, description });
           return next;
         });
         invalidateCache("user-playlists");
@@ -131,6 +185,16 @@ export function usePlaylists() {
         });
         // Also update optimistic sidebar entries with fresh data (image, count)
         const freshMap = new Map(freshPlaylists.map((p) => [p.uuid, p]));
+        setUpdatedPlaylists((prev) => {
+          let next = prev;
+          for (const [uuid, edited] of prev) {
+            const image = freshMap.get(uuid)?.image;
+            if (!edited.image || !image || image === edited.image) continue;
+            if (next === prev) next = new Map(prev);
+            next.set(uuid, { ...edited, image });
+          }
+          return next;
+        });
         setAddedToFolder((prev) => {
           const rootList = prev.get("root");
           if (!rootList?.length) return prev;
@@ -155,7 +219,54 @@ export function usePlaylists() {
         });
       })
       .catch(() => {});
-  }, [setUserPlaylists, setAddedToFolder]);
+  }, [setUserPlaylists, setAddedToFolder, setUpdatedPlaylists]);
+
+  /** Uploads a new cover, or goes back to the automatic one on null. */
+  const updatePlaylistCover = useCallback(
+    async (playlistId: string, imageB64: string | null): Promise<void> => {
+      let image: string | null = null;
+      try {
+        await queuePlaylistEdit(
+          playlistId,
+          async () => {
+            image = await setPlaylistCover(playlistId, imageB64);
+          },
+          { details: true },
+        );
+      } catch (error) {
+        console.error("Failed to update playlist cover:", error);
+        throw error;
+      } finally {
+        invalidateCache("user-playlists");
+      }
+      if (!image) {
+        // Saved, but the new cover wasn't being served yet.
+        setTimeout(refreshUserPlaylists, 3000);
+        return;
+      }
+      const cover: string = image;
+      const withCover = (prev: Playlist[]) =>
+        prev.map((p) =>
+          p.uuid === playlistId
+            ? { ...p, image: cover, squareImage: cover }
+            : p,
+        );
+      setUserPlaylists(withCover);
+      setAllPlaylists(withCover);
+      setUpdatedPlaylists((prev) =>
+        new Map(prev).set(playlistId, {
+          ...prev.get(playlistId),
+          image: cover,
+        }),
+      );
+    },
+    [
+      refreshUserPlaylists,
+      setAllPlaylists,
+      setUpdatedPlaylists,
+      setUserPlaylists,
+    ],
+  );
 
   const updatePlaylistTrackCount = useCallback(
     (playlistId: string, delta: number) => {
@@ -178,7 +289,9 @@ export function usePlaylists() {
     async (playlistId: string, trackId: number): Promise<void> => {
       updatePlaylistTrackCount(playlistId, 1);
       try {
-        await invoke("add_track_to_playlist", { playlistId, trackId });
+        await queuePlaylistEdit(playlistId, async () => {
+          await invoke("add_track_to_playlist", { playlistId, trackId });
+        });
         invalidateCache(`playlist:${playlistId}`);
         invalidateCache(`playlist-page:${playlistId}`);
         refreshUserPlaylists();
@@ -191,21 +304,164 @@ export function usePlaylists() {
     [updatePlaylistTrackCount, refreshUserPlaylists],
   );
 
+  /** Queued behind the playlist's other writes. Resolves false when a
+   *  `positional` removal was dropped because an earlier write failed. */
   const removeTrackFromPlaylist = useCallback(
-    async (playlistId: string, index: number): Promise<void> => {
+    async (
+      playlistId: string,
+      track: Track,
+      opts: { positional?: boolean } = {},
+    ): Promise<boolean> => {
+      // By the entry's own id, so sorting, filtering or a second copy of the
+      // same song can't point it at another entry.
+      if (!track.itemUuid) throw new Error("Playlist entry has no id");
+      const itemId = track.itemUuid;
       updatePlaylistTrackCount(playlistId, -1);
+      let sent = false;
       try {
-        await invoke("remove_track_from_playlist", { playlistId, index });
+        sent = await queuePlaylistEdit(
+          playlistId,
+          async () => {
+            await invoke("remove_track_from_playlist", {
+              playlistId,
+              entry: { trackId: track.id, itemId, itemType: track.itemType },
+            });
+          },
+          opts,
+        );
+      } catch (error: any) {
+        console.error("Failed to remove track from playlist:", error);
+        throw error;
+      } finally {
+        if (!sent) updatePlaylistTrackCount(playlistId, 1);
+      }
+      if (sent) {
         invalidateCache(`playlist:${playlistId}`);
         invalidateCache(`playlist-page:${playlistId}`);
         refreshUserPlaylists();
-      } catch (error: any) {
-        updatePlaylistTrackCount(playlistId, 1);
-        console.error("Failed to remove track from playlist:", error);
+      }
+      return sent;
+    },
+    [updatePlaylistTrackCount, refreshUserPlaylists],
+  );
+
+  /** Removes the entries by their own ids, in one queued write. Resolves with
+   *  what was removed; throws a PlaylistEditError (with what landed) when the
+   *  server stopped part-way or refused. */
+  const removePlaylistEntries = useCallback(
+    async (playlistId: string, tracks: Track[]): Promise<RemovedEntry[]> => {
+      // Positions are left to the backend, which finds them in one snapshot
+      // and skips entries that are gone.
+      const entries = tracks.map((t) => {
+        if (!t.itemUuid) throw new Error("Playlist entry has no id");
+        return {
+          trackId: t.id,
+          itemId: t.itemUuid,
+          itemType: t.itemType,
+          addedAt: t.dateAdded,
+        };
+      });
+      updatePlaylistTrackCount(playlistId, -entries.length);
+      let removed: RemovedEntry[] = [];
+      try {
+        await queuePlaylistEdit(playlistId, async () => {
+          const outcome = await invoke<RemoveOutcome>(
+            "remove_playlist_entries",
+            { playlistId, entries },
+          );
+          removed = outcome.removed;
+          if (outcome.error)
+            throw new PlaylistEditError(removed, outcome.error);
+        });
+      } catch (error) {
+        console.error("Failed to remove playlist entries:", error);
+        throw error instanceof PlaylistEditError
+          ? error
+          : new PlaylistEditError(removed, error);
+      } finally {
+        if (removed.length !== entries.length) {
+          updatePlaylistTrackCount(playlistId, entries.length - removed.length);
+        }
+        invalidateCache(`playlist:${playlistId}`);
+        invalidateCache(`playlist-page:${playlistId}`);
+        refreshUserPlaylists();
+      }
+      return removed;
+    },
+    [updatePlaylistTrackCount, refreshUserPlaylists],
+  );
+
+  /** Puts removed entries back at their old positions, in one queued write. */
+  const restorePlaylistEntries = useCallback(
+    async (playlistId: string, removed: RemovedEntry[]): Promise<void> => {
+      if (removed.length === 0) return;
+      let restored = 0;
+      try {
+        await queuePlaylistEdit(playlistId, async () => {
+          const outcome = await invoke<RestoreOutcome>(
+            "restore_playlist_entries",
+            { playlistId, removed },
+          );
+          restored = outcome.restored;
+          if (outcome.error) throw new PlaylistEditError([], outcome.error);
+        });
+      } catch (error) {
+        console.error("Failed to restore playlist entries:", error);
         throw error;
+      } finally {
+        if (restored > 0) updatePlaylistTrackCount(playlistId, restored);
+        invalidateCache(`playlist:${playlistId}`);
+        invalidateCache(`playlist-page:${playlistId}`);
+        refreshUserPlaylists();
       }
     },
     [updatePlaylistTrackCount, refreshUserPlaylists],
+  );
+
+  /** Moves entries by their own ids, step by step, in one queued write.
+   *  Throws a PlaylistEditError when the server refused part-way or the
+   *  write was dropped because an earlier one failed. */
+  const movePlaylistEntries = useCallback(
+    async (playlistId: string, steps: PlaylistMoveStep[]): Promise<void> => {
+      // Each entry moves once, with the first step that names it.
+      const seen = new Set<string>();
+      const payload = steps
+        .map((step) => ({
+          entries: step.tracks.flatMap((t) => {
+            if (!t.itemUuid) throw new Error("Playlist entry has no id");
+            if (seen.has(t.itemUuid)) return [];
+            seen.add(t.itemUuid);
+            return [
+              { trackId: t.id, itemId: t.itemUuid, itemType: t.itemType },
+            ];
+          }),
+          positionBefore: step.before,
+        }))
+        .filter((step) => step.entries.length > 0);
+      try {
+        const sent = await queuePlaylistEdit(
+          playlistId,
+          async () => {
+            const outcome = await invoke<MoveOutcome>("move_playlist_entries", {
+              playlistId,
+              steps: payload,
+            });
+            if (outcome.error) throw new PlaylistEditError([], outcome.error);
+          },
+          { positional: true },
+        );
+        if (!sent) throw new PlaylistEditError([], "dropped");
+      } catch (error) {
+        console.error("Failed to move playlist entries:", error);
+        throw error instanceof PlaylistEditError
+          ? error
+          : new PlaylistEditError([], error);
+      } finally {
+        invalidateCache(`playlist:${playlistId}`);
+        invalidateCache(`playlist-page:${playlistId}`);
+      }
+    },
+    [],
   );
 
   const deletePlaylist = useCallback(
@@ -251,10 +507,13 @@ export function usePlaylists() {
       onDupes: OnDupes = "SKIP",
     ): Promise<number[]> => {
       try {
-        const added = await invoke<number[]>("add_tracks_to_playlist", {
-          playlistId,
-          trackIds,
-          onDupes,
+        let added: number[] = [];
+        await queuePlaylistEdit(playlistId, async () => {
+          added = await invoke<number[]>("add_tracks_to_playlist", {
+            playlistId,
+            trackIds,
+            onDupes,
+          });
         });
         if (added.length > 0) {
           updatePlaylistTrackCount(playlistId, added.length);
@@ -281,9 +540,13 @@ export function usePlaylists() {
     userPlaylists,
     createPlaylist,
     updatePlaylist,
+    updatePlaylistCover,
     deletePlaylist,
     addTrackToPlaylist,
     removeTrackFromPlaylist,
+    removePlaylistEntries,
+    restorePlaylistEntries,
+    movePlaylistEntries,
     addTracksToPlaylist,
   };
 }

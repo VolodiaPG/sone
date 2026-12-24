@@ -1,8 +1,8 @@
 use base64::Engine;
+use futures_util::FutureExt;
 use rand::RngExt;
 use serde::Serialize;
 use sha2::{Digest, Sha256};
-use std::fs;
 use std::sync::Mutex;
 use std::sync::OnceLock;
 use tauri::{AppHandle, Emitter, Manager, State, WebviewUrl, WebviewWindowBuilder};
@@ -192,9 +192,7 @@ pub fn parse_token_data(raw_text: String) -> Result<ParsedTokens, SoneError> {
     let access_token = json_access;
 
     if client_id.is_none() && refresh_token.is_none() && access_token.is_none() {
-        return Err(SoneError::Parse(
-            "Could not find any credentials or tokens in the pasted text.".into(),
-        ));
+        return Err(SoneError::user("auth.noCredentialsFound"));
     }
     Ok(ParsedTokens {
         client_id,
@@ -218,9 +216,7 @@ pub async fn import_session(
         &client_id[..client_id.len().min(8)]
     );
     if client_id.is_empty() || refresh_token.is_empty() {
-        return Err(SoneError::NotConfigured(
-            "Client ID and refresh token are required".into(),
-        ));
+        return Err(SoneError::user("auth.clientIdAndTokenRequired"));
     }
     let mut client = state.tidal_client.lock().await;
     client.set_credentials(&client_id, &client_secret);
@@ -254,14 +250,14 @@ pub async fn import_session(
         tokens
     };
 
-    let mut settings = state.load_settings().unwrap_or_default();
-    settings.auth_tokens = Some(final_tokens.clone());
-    // Only persist user-provided credentials, not embedded defaults
-    if !are_embedded_defaults(&client_id, &client_secret) {
-        settings.client_id = client_id;
-        settings.client_secret = client_secret;
-    }
-    state.save_settings(&settings)?;
+    state.update_settings_or_reset(|s| {
+        s.auth_tokens = Some(final_tokens.clone());
+        // Only persist user-provided credentials, not embedded defaults
+        if !are_embedded_defaults(&client_id, &client_secret) {
+            s.client_id = client_id;
+            s.client_secret = client_secret;
+        }
+    })?;
 
     restore_session_services(&app).await;
 
@@ -300,18 +296,18 @@ pub async fn poll_device_auth(
             }
 
             // Save tokens and credentials
-            let mut settings = state.load_settings().unwrap_or_default();
-            settings.auth_tokens = Some(tokens.clone());
-            settings.auth_method = AuthMethod::LoginCode;
-            // Only persist user-provided credentials, not embedded defaults
-            if !are_embedded_defaults(&client_id, &client_secret) {
-                settings.client_id = client_id;
-                settings.client_secret = client_secret;
-            } else {
-                settings.client_id = String::new();
-                settings.client_secret = String::new();
-            }
-            state.save_settings(&settings)?;
+            state.update_settings_or_reset(|s| {
+                s.auth_tokens = Some(tokens.clone());
+                s.auth_method = AuthMethod::LoginCode;
+                // Only persist user-provided credentials, not embedded defaults
+                if !are_embedded_defaults(&client_id, &client_secret) {
+                    s.client_id = client_id;
+                    s.client_secret = client_secret;
+                } else {
+                    s.client_id = String::new();
+                    s.client_secret = String::new();
+                }
+            })?;
 
             // restore_session_services does not lock tidal_client, so calling
             // it while `client` is still in scope is safe (no re-entrant lock).
@@ -361,7 +357,7 @@ fn build_pkce_params(client_id: &str) -> PkceAuthParams {
 pub fn start_pkce_auth(client_id: String) -> Result<PkceAuthParams, SoneError> {
     log::debug!("[start_pkce_auth]");
     if client_id.is_empty() {
-        return Err(SoneError::NotConfigured("Client ID is required".into()));
+        return Err(SoneError::user("auth.clientIdRequired"));
     }
     Ok(build_pkce_params(&client_id))
 }
@@ -389,21 +385,21 @@ pub async fn complete_pkce_auth(
     }
 
     // Save tokens and credentials
-    let mut settings = state.load_settings().unwrap_or_default();
-    settings.auth_tokens = Some(tokens.clone());
-    settings.auth_method = AuthMethod::Pkce;
-    settings.legacy_auth_notice_count = 0;
-    // Only persist user-provided credentials, not embedded defaults
-    if !are_embedded_pkce_defaults(&client_id, &client_secret)
-        && !are_embedded_defaults(&client_id, &client_secret)
-    {
-        settings.client_id = client_id;
-        settings.client_secret = client_secret;
-    } else {
-        settings.client_id = String::new();
-        settings.client_secret = String::new();
-    }
-    state.save_settings(&settings)?;
+    state.update_settings_or_reset(|s| {
+        s.auth_tokens = Some(tokens.clone());
+        s.auth_method = AuthMethod::Pkce;
+        s.legacy_auth_notice_count = 0;
+        // Only persist user-provided credentials, not embedded defaults
+        if !are_embedded_pkce_defaults(&client_id, &client_secret)
+            && !are_embedded_defaults(&client_id, &client_secret)
+        {
+            s.client_id = client_id;
+            s.client_secret = client_secret;
+        } else {
+            s.client_id = String::new();
+            s.client_secret = String::new();
+        }
+    })?;
 
     restore_session_services(&app).await;
 
@@ -441,19 +437,22 @@ pub async fn logout(state: State<'_, AppState>) -> Result<(), SoneError> {
     // credentials (client_id/secret) for the next login.
     {
         let mut client = state.tidal_client.lock().await;
-        client.tokens = None;
-        client.country_code = "US".to_string();
+        client.end_session();
     }
 
     // Clear auth tokens + purge scrobble creds from settings; keep the rest
     // (audio prefs, Discord/MCP settings, mcp_token).
-    if let Some(mut settings) = state.load_settings() {
-        settings.auth_tokens = None;
-        settings.last_track_id = None;
-        settings.scrobble = Default::default();
-        state.save_settings(&settings).ok();
-    } else {
-        fs::remove_file(&state.settings_path).ok();
+    // If the tokens can't be cleared in place, move the whole file aside
+    // (kept for recovery) so the sign-out still holds on the next launch.
+    if let Err(e) = state.update_settings_or_reset(|s| {
+        s.auth_tokens = None;
+        s.last_track_id = None;
+        s.scrobble = Default::default();
+    }) {
+        log::warn!("Failed to clear the session from settings: {e}");
+        if let Err(e) = state.set_aside_settings() {
+            log::error!("Signed out, but the session is still on disk: {e}");
+        }
     }
 
     // Clear all cached data.
@@ -486,18 +485,21 @@ const LEGACY_AUTH_NOTICE_LIMIT: u8 = 3;
 
 #[tauri::command]
 pub fn consume_legacy_auth_notice(state: State<'_, AppState>) -> Result<bool, SoneError> {
-    let Some(mut settings) = state.load_settings() else {
-        return Ok(false);
+    let show = |s: &crate::Settings| {
+        s.auth_tokens.is_some()
+            && s.auth_method == AuthMethod::LoginCode
+            && s.legacy_auth_notice_count < LEGACY_AUTH_NOTICE_LIMIT
     };
-    if settings.auth_tokens.is_none()
-        || settings.auth_method != AuthMethod::LoginCode
-        || settings.legacy_auth_notice_count >= LEGACY_AUTH_NOTICE_LIMIT
-    {
+    if !state.load_settings().is_some_and(|s| show(&s)) {
         return Ok(false);
     }
-    settings.legacy_auth_notice_count = settings.legacy_auth_notice_count.saturating_add(1);
-    state.save_settings(&settings)?;
-    Ok(true)
+    state.update_settings(|s| {
+        if !show(s) {
+            return false;
+        }
+        s.legacy_auth_notice_count = s.legacy_auth_notice_count.saturating_add(1);
+        true
+    })
 }
 
 #[tauri::command]
@@ -545,6 +547,7 @@ fn is_pkce_tv_cancel(url: &tauri::Url) -> bool {
 
 /// A sign-in page load that failed for a reason other than our own refusals
 /// (cancel URL, intercepted redirect) or a cancelled/blocked navigation.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 fn pkce_load_failure_is_offline(failing_uri: &str, benign: bool) -> bool {
     if benign || failing_uri.starts_with(PKCE_TV_CANCEL_URL) {
         return false;
@@ -635,13 +638,13 @@ async fn finish_embedded_pkce(
         log::warn!("session country refresh failed: {}", e.log_safe());
     }
 
-    let mut settings = state.load_settings().unwrap_or_default();
-    settings.auth_tokens = Some(tokens.clone());
-    settings.auth_method = AuthMethod::Pkce;
-    settings.legacy_auth_notice_count = 0;
-    settings.client_id = String::new();
-    settings.client_secret = String::new();
-    state.save_settings(&settings)?;
+    state.update_settings_or_reset(|s| {
+        s.auth_tokens = Some(tokens.clone());
+        s.auth_method = AuthMethod::Pkce;
+        s.legacy_auth_notice_count = 0;
+        s.client_id = String::new();
+        s.client_secret = String::new();
+    })?;
 
     // Covers both the embedded-webview path and complete_pkce_browser_login.
     restore_session_services(&app).await;
@@ -659,12 +662,14 @@ async fn finish_embedded_pkce(
 /// `zoom` (TV mode) opens the window maximized with its page scaled up, so
 /// the sign-in form is readable from the couch.
 #[tauri::command]
-pub async fn start_pkce_login_window(app: AppHandle, zoom: Option<f64>) -> Result<(), SoneError> {
+pub async fn start_pkce_login_window(
+    app: AppHandle,
+    title: String,
+    zoom: Option<f64>,
+) -> Result<(), SoneError> {
     log::debug!("[start_pkce_login_window]");
     if !crate::embedded_config::has_pkce_keys() {
-        return Err(SoneError::NotConfigured(
-            "PKCE credentials are not embedded in this build".into(),
-        ));
+        return Err(SoneError::user("auth.pkceMissing"));
     }
     let client_id = crate::embedded_config::stream_key_c();
     let params = build_pkce_params(&client_id);
@@ -695,7 +700,7 @@ pub async fn start_pkce_login_window(app: AppHandle, zoom: Option<f64>) -> Resul
 
     let app_for_handler = app.clone();
     let mut builder = WebviewWindowBuilder::new(&app, "pkce-login", WebviewUrl::External(blank))
-        .title("Sign in to TIDAL")
+        .title(title)
         .inner_size(1024.0, 768.0)
         .center()
         .resizable(true)
@@ -735,7 +740,7 @@ pub async fn start_pkce_login_window(app: AppHandle, zoom: Option<f64>) -> Resul
                                 let _ = app.emit("pkce-login-success", &tokens);
                             }
                             Err(e) => {
-                                let _ = app.emit("pkce-login-error", format!("{}", e));
+                                let _ = app.emit("pkce-login-error", &e);
                             }
                         }
                     });
@@ -743,10 +748,8 @@ pub async fn start_pkce_login_window(app: AppHandle, zoom: Option<f64>) -> Resul
                 }
                 // Code missing — surface an error and let nav happen so
                 // the user can see what TIDAL returned.
-                let _ = app_for_handler.emit(
-                    "pkce-login-error",
-                    "Tidal redirect did not include an authorization code".to_string(),
-                );
+                let _ =
+                    app_for_handler.emit("pkce-login-error", &SoneError::user("auth.codeMissing"));
             }
             true
         });
@@ -757,7 +760,7 @@ pub async fn start_pkce_login_window(app: AppHandle, zoom: Option<f64>) -> Resul
     }
     let window = builder
         .build()
-        .map_err(|e| SoneError::NotConfigured(format!("Failed to create login window: {}", e)))?;
+        .map_err(|e| SoneError::user_with("auth.loginWindow", e))?;
 
     #[cfg(target_os = "linux")]
     crate::webview_proxy_auth::install_window(&window);
@@ -806,10 +809,7 @@ pub async fn start_pkce_login_window(app: AppHandle, zoom: Option<f64>) -> Resul
             wv.load_uri(&authorize_url);
         }) {
             let _ = window.close();
-            return Err(SoneError::NotConfigured(format!(
-                "Failed to set up login window: {}",
-                e
-            )));
+            return Err(SoneError::user_with("auth.loginWindowSetup", e));
         }
     }
 
@@ -835,9 +835,7 @@ pub async fn start_pkce_login_window(app: AppHandle, zoom: Option<f64>) -> Resul
 pub fn start_pkce_browser_login() -> Result<PkceAuthParams, SoneError> {
     log::debug!("[start_pkce_browser_login]");
     if !crate::embedded_config::has_pkce_keys() {
-        return Err(SoneError::NotConfigured(
-            "PKCE credentials are not embedded in this build".into(),
-        ));
+        return Err(SoneError::user("auth.pkceMissing"));
     }
     let client_id = crate::embedded_config::stream_key_c();
     Ok(build_pkce_params(&client_id))
@@ -862,8 +860,12 @@ pub async fn get_user_profile(
     user_id: u64,
 ) -> Result<(String, Option<String>), SoneError> {
     log::debug!("[get_user_profile]");
-    let mut client = state.tidal_client.lock().await;
-    client.get_user_profile(user_id).await
+    state
+        .browse
+        .run_list(&state.tidal_client, move |c| {
+            c.get_user_profile(user_id).boxed()
+        })
+        .await
 }
 
 #[cfg(test)]

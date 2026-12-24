@@ -8,6 +8,7 @@ import {
   startTransition,
 } from "react";
 import { useAtomValue, useAtom } from "jotai";
+import { useTranslation } from "react-i18next";
 import { usePlaySource } from "../hooks/usePlaySource";
 import { useAuth } from "../hooks/useAuth";
 import { useFavorites } from "../hooks/useFavorites";
@@ -19,6 +20,7 @@ import {
   getFavoriteVideos,
   getPageSection,
 } from "../api/tidal";
+import i18n from "../i18n";
 import { safeErrorMessage } from "../lib/errorUtils";
 import {
   buildMediaItem,
@@ -27,7 +29,7 @@ import {
 } from "../utils/itemHelpers";
 import { favoriteTrackIdsAtom, trackSortPrefsAtom } from "../atoms/favorites";
 import { type Track, type TidalVideo, type MediaItemType } from "../types";
-import TrackList from "./TrackList";
+import TrackList, { type SelectAllTotal } from "./TrackList";
 import MediaGrid from "./MediaGrid";
 import MediaCard from "./MediaCard";
 import MediaContextMenu from "./MediaContextMenu";
@@ -55,6 +57,7 @@ type FavoritesTab = (typeof FAVORITES_TABS)[number];
  *  playFromSource/playAllFromSource exactly like an audio track — giving the video
  *  tab a full queue with working prev/next, like the tracks tab. */
 export default function FavoritesView({ onBack }: FavoritesViewProps) {
+  const { t } = useTranslation(["library", "common"]);
   const [trackSortPrefs, setTrackSortPrefs] = useAtom(trackSortPrefsAtom);
   const { authTokens } = useAuth();
   const favoriteTrackIds = useAtomValue(favoriteTrackIdsAtom);
@@ -92,11 +95,27 @@ export default function FavoritesView({ onBack }: FavoritesViewProps) {
   const generationRef = useRef(0);
   const isFirstLoadRef = useRef(true);
 
+  // TIDAL counts favorites that are no longer available in totalNumberOfItems
+  // and in the offset, but leaves them out of `items`, so pages come back short
+  // and the last ones can come back empty while offset < total. Advance by the
+  // window requested, not by the items received: the latter re-reads part of
+  // the previous window, and after an empty page it requests the same page
+  // forever (from the in-memory cache, without yielding, so the page freezes).
   const offsetRef = useRef(0);
   const hasMoreRef = useRef(true);
+  const [hasMore, setHasMore] = useState(false);
 
   const bgFetchingRef = useRef(false);
+  const loadMoreRef = useRef<Promise<void> | null>(null);
   const rawTracksRef = useRef<Track[]>([]);
+  // A love appears once, so a window that overlaps what is loaded adds nothing.
+  const appendRaw = (items: Track[]) => {
+    const seen = new Set(rawTracksRef.current.map((t) => t.id));
+    rawTracksRef.current = [
+      ...rawTracksRef.current,
+      ...items.filter((t) => !seen.has(t.id)),
+    ];
+  };
 
   const handleSort = useCallback(
     (column: string | null, direction: "ASC" | "DESC" | null) => {
@@ -128,7 +147,7 @@ export default function FavoritesView({ onBack }: FavoritesViewProps) {
     const userId = authTokens?.user_id;
     if (userId == null) {
       setLoading(false);
-      setError("Not authenticated");
+      setError(i18n.t("library:favorites.notSignedIn"));
       return;
     }
 
@@ -158,14 +177,17 @@ export default function FavoritesView({ onBack }: FavoritesViewProps) {
 
         setAllTracks(firstPage.items);
         setTotalTracks(firstPage.totalNumberOfItems);
-        offsetRef.current = firstPage.items.length;
+        offsetRef.current = FAVORITE_TRACKS_PAGE_SIZE;
         rawTracksRef.current = firstPage.items;
         hasMoreRef.current =
-          firstPage.items.length < firstPage.totalNumberOfItems;
+          FAVORITE_TRACKS_PAGE_SIZE < firstPage.totalNumberOfItems;
+        setHasMore(hasMoreRef.current);
       } catch (err: any) {
         if (generationRef.current !== gen) return;
         console.error("Failed to load favorites:", err);
-        setError(safeErrorMessage(err, "Failed to load favorites"));
+        setError(
+          safeErrorMessage(err, i18n.t("library:favorites.loadFailedDetail")),
+        );
       } finally {
         if (generationRef.current === gen) {
           setLoading(false);
@@ -287,15 +309,22 @@ export default function FavoritesView({ onBack }: FavoritesViewProps) {
     }
   }, [loadingMoreVideos, authTokens?.user_id]);
 
-  // Fetch all remaining pages in the background, appending to state as they arrive
+  // Fetch all remaining pages in the background, appending to state as they
+  // arrive; a call while it runs waits for it.
+  const bgFetchRef = useRef<Promise<void> | null>(null);
   const fetchRemaining = useCallback(async () => {
-    if (bgFetchingRef.current || !hasMoreRef.current) return;
+    if (bgFetchingRef.current) return bgFetchRef.current ?? undefined;
+    if (!hasMoreRef.current) return;
     const userId = authTokens?.user_id;
     if (userId == null) return;
     const gen = generationRef.current;
 
     bgFetchingRef.current = true;
+    let done!: () => void;
+    bgFetchRef.current = new Promise<void>((resolve) => (done = resolve));
     try {
+      // A load-more already on its way would request the same window.
+      if (loadMoreRef.current) await loadMoreRef.current;
       while (hasMoreRef.current && generationRef.current === gen) {
         const page = await getFavoriteTracks(
           userId,
@@ -307,30 +336,37 @@ export default function FavoritesView({ onBack }: FavoritesViewProps) {
         if (generationRef.current !== gen) return;
 
         const newItems = page.items;
+        offsetRef.current += FAVORITE_TRACKS_PAGE_SIZE;
+        appendRaw(newItems);
+        hasMoreRef.current = offsetRef.current < page.totalNumberOfItems;
+        const more = hasMoreRef.current;
         startTransition(() => {
           setAllTracks((prev) => {
             const seen = new Set(prev.map((t) => t.id));
             return [...prev, ...newItems.filter((t) => !seen.has(t.id))];
           });
           setTotalTracks(page.totalNumberOfItems);
+          setHasMore(more);
         });
-        offsetRef.current += newItems.length;
-        rawTracksRef.current = [...rawTracksRef.current, ...newItems];
-        hasMoreRef.current = offsetRef.current < page.totalNumberOfItems;
       }
     } catch (err) {
       console.error("Failed to background-fetch favorites:", err);
     } finally {
-      bgFetchingRef.current = false;
+      // After a re-sort the flag belongs to the new run.
+      if (generationRef.current === gen) bgFetchingRef.current = false;
+      done();
     }
   }, [authTokens?.user_id, sortColumn, sortDirection]);
 
   // Manual load-more (infinite scroll trigger) — also kicks off full background fetch
   const loadMore = useCallback(async () => {
-    if (loadingMore || !hasMoreRef.current) return;
+    if (loadMoreRef.current || !hasMoreRef.current) return;
     if (bgFetchingRef.current) return; // background fetch already running
 
     const gen = generationRef.current;
+    let done!: () => void;
+    const run = new Promise<void>((resolve) => (done = resolve));
+    loadMoreRef.current = run;
     setLoadingMore(true);
     try {
       const userId = authTokens?.user_id;
@@ -348,17 +384,31 @@ export default function FavoritesView({ onBack }: FavoritesViewProps) {
         return [...prev, ...page.items.filter((t) => !seen.has(t.id))];
       });
       setTotalTracks(page.totalNumberOfItems);
-      offsetRef.current += page.items.length;
-      rawTracksRef.current = [...rawTracksRef.current, ...page.items];
+      offsetRef.current += FAVORITE_TRACKS_PAGE_SIZE;
+      appendRaw(page.items);
       hasMoreRef.current = offsetRef.current < page.totalNumberOfItems;
+      setHasMore(hasMoreRef.current);
     } catch (err) {
       console.error("Failed to load more favorites:", err);
     } finally {
+      if (loadMoreRef.current === run) loadMoreRef.current = null;
+      done();
       setLoadingMore(false);
     }
-  }, [loadingMore, authTokens?.user_id, sortColumn, sortDirection]);
+  }, [authTokens?.user_id, sortColumn, sortDirection]);
 
-  const hasMore = allTracks.length < totalTracks;
+  // Un-loving a loaded track moves every later one up a position on the
+  // server, so the next window starts one earlier (as a playlist removal does).
+  const lovedIdsRef = useRef(favoriteTrackIds);
+  useEffect(() => {
+    const before = lovedIdsRef.current;
+    lovedIdsRef.current = favoriteTrackIds;
+    if (!hasMoreRef.current) return;
+    const loaded = new Set(rawTracksRef.current.map((t) => t.id));
+    for (const id of before) {
+      if (!favoriteTrackIds.has(id) && loaded.has(id)) offsetRef.current -= 1;
+    }
+  }, [favoriteTrackIds]);
 
   // Filter out unfavorited tracks in real-time
   const tracks = useMemo(
@@ -366,9 +416,32 @@ export default function FavoritesView({ onBack }: FavoritesViewProps) {
     [allTracks, favoriteTrackIds],
   );
 
+  const isLoved = useCallback(
+    (t: Track) => favoriteTrackIds.has(t.id),
+    [favoriteTrackIds],
+  );
+
   // Local search / filter (debounce handled inside DebouncedFilterInput)
   const [searchQuery, setSearchQuery] = useState("");
   const isFiltering = searchQuery.trim().length > 0;
+
+  /** Every loved track, for "Select all": rejects when the rest didn't load. */
+  const loadAll = useCallback(async () => {
+    const gen = generationRef.current;
+    await fetchRemaining();
+    if (generationRef.current !== gen || hasMoreRef.current) {
+      throw new Error("The rest of Loved Tracks didn't load");
+    }
+    return rawTracksRef.current.filter((t) => lovedIdsRef.current.has(t.id));
+  }, [fetchRemaining]);
+
+  const selectAllTotal = useMemo<SelectAllTotal | undefined>(
+    () =>
+      hasMore && !isFiltering
+        ? { total: totalTracks, label: t("common:lovedTracks"), loadAll }
+        : undefined,
+    [hasMore, isFiltering, totalTracks, loadAll, t],
+  );
 
   // Lets an in-flight scroll restore pull the pages it needs directly, instead
   // of the viewport tripping the pagination sentinel step by step.
@@ -434,17 +507,17 @@ export default function FavoritesView({ onBack }: FavoritesViewProps) {
 
   const { navigateToExplore, navigateToExplorePage } = useNavigation();
 
-  // "Go to videos" CTA: reuse the Explore page's Videos link (its apiPath is
-  // runtime data), falling back to the Explore landing if not found.
+  // "Go to videos" CTA: reuse the Explore page's Videos link, falling back to
+  // the Explore landing if not found.
   const handleGoToVideos = useCallback(async () => {
     try {
       const { sections } = await getPageSection("pages/explore");
       for (const s of sections) {
         const item = (s.items as any[] | undefined)?.find(
-          (i) => i?.apiPath && getItemTitle(i) === "Videos",
+          (i) => i?.apiPath === "pages/videos",
         );
         if (item) {
-          navigateToExplorePage(item.apiPath, "Videos");
+          navigateToExplorePage(item.apiPath, getItemTitle(item));
           return;
         }
       }
@@ -536,14 +609,14 @@ export default function FavoritesView({ onBack }: FavoritesViewProps) {
         <div className="flex flex-col items-center gap-4 text-center px-8">
           <Heart size={48} className="text-th-text-disabled" />
           <p className="text-th-text-primary font-semibold text-lg">
-            Couldn't load favorites
+            {t("favorites.loadFailed")}
           </p>
           <p className="text-th-text-muted text-sm max-w-md">{error}</p>
           <button
             onClick={onBack}
             className="mt-2 px-6 py-2 bg-th-text-primary text-th-base rounded-full text-sm font-bold hover:scale-105 transition-transform"
           >
-            Go back
+            {t("common:goBack")}
           </button>
         </div>
       </div>
@@ -566,15 +639,13 @@ export default function FavoritesView({ onBack }: FavoritesViewProps) {
             </div>
             <div className="flex flex-col gap-2 pb-1 min-w-0">
               <span className="text-[12px] font-bold text-th-text-secondary uppercase tracking-widest">
-                Collection
+                {t("common:collection")}
               </span>
-              <h1 className="text-[42px] font-extrabold text-th-text-primary leading-none tracking-tight">
-                Loved Tracks
+              <h1 className="text-[42px] font-extrabold text-th-text-primary leading-none tracking-tight wrap-break-word">
+                {t("favorites.heading")}
               </h1>
               <div className="text-[12px] text-th-text-muted uppercase tracking-wide mt-2">
-                <span>
-                  {totalTracks} TRACK{totalTracks !== 1 ? "S" : ""}
-                </span>
+                <span>{t("common:count.tracks", { count: totalTracks })}</span>
               </div>
             </div>
           </div>
@@ -590,14 +661,14 @@ export default function FavoritesView({ onBack }: FavoritesViewProps) {
               className="flex items-center gap-2 px-6 py-2.5 bg-th-button/40 text-th-text-primary font-bold text-sm rounded-full hover:bg-th-button/60 hover:scale-[1.03] transition-[transform,filter,background-color] duration-150"
             >
               <Shuffle size={18} />
-              Shuffle
+              {t("common:shufflePlay")}
             </button>
           </div>
 
           {/* Search / Filter bar */}
           <div className="px-8 pb-4 relative z-10">
             <DebouncedFilterInput
-              placeholder="Filter on title, artist or album"
+              placeholder={t("common:filterTracks")}
               onChange={setSearchQuery}
               onFocus={handleSearchFocus}
             />
@@ -618,7 +689,9 @@ export default function FavoritesView({ onBack }: FavoritesViewProps) {
                   : "bg-th-hl-med text-th-text-secondary hover:bg-th-inset"
               }`}
             >
-              {id === "tracks" ? "Tracks" : "Videos"}
+              {id === "tracks"
+                ? t("common:media.tracks")
+                : t("common:media.videos")}
             </button>
           ))}
         </div>
@@ -641,14 +714,18 @@ export default function FavoritesView({ onBack }: FavoritesViewProps) {
             sortColumn={sortColumn}
             sortDirection={sortDirection}
             onSort={handleSort}
+            defaultSortColumn="DATE"
             sortLoading={sortLoading}
             virtualize
+            selectAllTotal={selectAllTotal}
+            filtered={isFiltering}
+            inCollection={isLoved}
           />
 
           {/* End of list */}
           {tracks.length > 0 && (
-            <div className="py-6 text-center text-[13px] text-th-text-disabled">
-              {totalTracks} TRACK{totalTracks !== 1 ? "S" : ""}
+            <div className="py-6 text-center text-[13px] text-th-text-disabled uppercase">
+              {t("common:count.tracks", { count: totalTracks })}
             </div>
           )}
 
@@ -657,10 +734,10 @@ export default function FavoritesView({ onBack }: FavoritesViewProps) {
             <div className="py-16 text-center">
               <Heart size={48} className="text-th-text-disabled mx-auto mb-4" />
               <p className="text-th-text-primary font-semibold text-lg mb-2">
-                No loved tracks yet
+                {t("favorites.empty")}
               </p>
               <p className="text-th-text-muted text-sm">
-                Heart tracks on TIDAL to see them here.
+                {t("favorites.emptyHint")}
               </p>
             </div>
           )}
@@ -675,25 +752,25 @@ export default function FavoritesView({ onBack }: FavoritesViewProps) {
                 className="text-th-text-disabled mx-auto mb-4"
               />
               <p className="text-th-text-primary font-semibold text-lg mb-2">
-                No favorite videos yet
+                {t("favorites.noVideos")}
               </p>
               <p className="text-th-text-muted text-sm mb-5">
-                Favorite a video and it'll show up here.
+                {t("favorites.noVideosHint")}
               </p>
               <button
                 onClick={handleGoToVideos}
                 className="px-5 py-2 rounded-full bg-th-text-primary text-th-base text-[13px] font-semibold hover:opacity-90 transition-opacity duration-150"
               >
-                Go to videos
+                {t("favorites.goToVideos")}
               </button>
             </div>
           ) : filteredVideos.length === 0 ? (
             <div className="py-16 text-center">
               <p className="text-th-text-primary font-semibold text-lg mb-2">
-                No results
+                {t("favorites.noMatches")}
               </p>
               <p className="text-th-text-muted text-sm">
-                No videos match “{searchQuery.trim()}”.
+                {t("favorites.noMatchesHint", { query: searchQuery.trim() })}
               </p>
             </div>
           ) : (
@@ -739,7 +816,7 @@ export default function FavoritesView({ onBack }: FavoritesViewProps) {
               )}
               {loadingMoreVideos && (
                 <div className="py-4 text-center text-[13px] text-th-text-disabled">
-                  Loading…
+                  {t("common:loading")}
                 </div>
               )}
             </>

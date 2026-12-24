@@ -1,9 +1,12 @@
 mod audio;
+mod browse;
 pub mod cache;
 mod commands;
 #[cfg(target_os = "macos")]
 mod coreaudio_output;
 mod crypto;
+#[cfg(target_os = "linux")]
+mod device_reserve;
 mod discord;
 mod discord_ipc;
 mod embedded_config;
@@ -11,6 +14,7 @@ mod embedded_lastfm;
 mod embedded_librefm;
 mod error;
 mod idle_inhibit;
+mod language;
 pub mod logging;
 mod media_controls;
 mod rate_gate;
@@ -24,12 +28,15 @@ mod tray;
 mod window_state;
 mod tidal_api;
 mod save_for_later;
+mod settings_store;
 mod tidal_report;
 pub mod mcp;
 pub mod overlay;
 mod http_util;
 pub mod proxy;
 pub mod render_mode;
+pub mod gst_selfcheck;
+pub mod updater;
 mod proxy_http;
 
 pub use error::SoneError;
@@ -38,9 +45,10 @@ pub use signal_path::{SignalPath, SignalPathTracker};
 use audio::{AudioDevice, AudioPlayer};
 use cache::DiskCache;
 use crypto::Crypto;
+use settings_store::SettingsStore;
 use serde::{Deserialize, Serialize};
 use std::fs;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -130,6 +138,8 @@ pub struct ProxySettings {
 #[derive(Debug, Serialize, Deserialize, Clone)]
 pub struct Settings {
     pub auth_tokens: Option<AuthTokens>,
+    /// No longer written (the frontend owns the volume); kept so files stay
+    /// readable by older builds.
     #[serde(default = "defaults::volume")]
     pub volume: f32,
     pub last_track_id: Option<u64>,
@@ -193,6 +203,8 @@ pub struct Settings {
     /// Settings → Scrobbling.
     #[serde(default = "defaults::yes")]
     pub report_plays: bool,
+    #[serde(default = "defaults::yes")]
+    pub update_check_on_launch: bool,
 }
 
 impl Default for Settings {
@@ -225,6 +237,7 @@ impl Default for Settings {
             overlay_port: 5578,
             overlay_host: "127.0.0.1".to_string(),
             report_plays: true,
+            update_check_on_launch: true,
         }
     }
 }
@@ -233,6 +246,10 @@ pub struct AppState {
     pub audio_player: Arc<AudioPlayer>,
     pub pipeline_probe: Arc<crate::pipeline_probe::PipelineProbe>,
     pub tidal_client: Mutex<TidalClient>,
+    /// A copy of the client's locale for cache lookups and `browse`, which must
+    /// not wait for the client lock.
+    pub locale: Arc<std::sync::RwLock<&'static str>>,
+    pub browse: browse::BrowseLane,
     /// The one reqwest client every consumer shares. Blocked plans hold an
     /// `Err`, so no caller can fall back to an unproxied client.
     pub proxied_http: crate::proxy_http::ProxiedHttp,
@@ -246,6 +263,7 @@ pub struct AppState {
     /// to restart. Read it through `host_caps()`.
     pub host_caps: std::sync::Mutex<crate::proxy::HostCaps>,
     pub settings_path: PathBuf,
+    settings_store: Arc<SettingsStore>,
     pub cache_dir: PathBuf,
     pub disk_cache: DiskCache,
     pub crypto: Arc<Crypto>,
@@ -275,6 +293,9 @@ pub struct AppState {
     pub overlay_handle: Mutex<Option<crate::overlay::OverlayHandle>>,
     pub signal_path: Arc<SignalPathTracker>,
     pub render_trial: std::sync::Mutex<Option<render_mode::ActiveTrial>>,
+    /// Off-the-record mode for the current app session, nothing is persisted
+    /// no scrobbling and no TIDAL play reports while it's on
+    pub private_session: AtomicBool,
 }
 
 /// The config directory, resolvable before `AppState` exists — `main.rs` needs
@@ -306,21 +327,8 @@ pub fn now_ms() -> u64 {
 /// refresh, including the automatic one after a 401 — without it the stored
 /// access token stays stale and each launch burns a 401 before the first
 /// request succeeds.
-fn persist_auth_tokens(path: &Path, crypto: &Crypto, tokens: &AuthTokens) {
-    let mut settings = fs::read(path)
-        .ok()
-        .and_then(|data| crypto.decrypt(&data).ok())
-        .and_then(|plain| serde_json::from_slice::<Settings>(&plain).ok())
-        .unwrap_or_default();
-    settings.auth_tokens = Some(tokens.clone());
-
-    let write = || -> Result<(), SoneError> {
-        let json = serde_json::to_string_pretty(&settings)?;
-        let encrypted = crypto.encrypt(json.as_bytes())?;
-        fs::write(path, encrypted)?;
-        Ok(())
-    };
-    if let Err(e) = write() {
+fn persist_auth_tokens(store: &SettingsStore, tokens: &AuthTokens) {
+    if let Err(e) = store.update(|s| s.auth_tokens = Some(tokens.clone())) {
         log::warn!("Failed to persist refreshed auth tokens: {e}");
     }
 }
@@ -347,12 +355,16 @@ impl AppState {
 
         let disk_cache = DiskCache::new(&cache_dir, crypto.clone());
 
-        // Load preferences from saved settings (decrypt if needed)
-        let mut saved = fs::read(&settings_path)
-            .ok()
-            .and_then(|data| crypto.decrypt(&data).ok())
-            .and_then(|plain| String::from_utf8(plain).ok())
-            .and_then(|s| serde_json::from_str::<Settings>(&s).ok());
+        let settings_store = Arc::new(SettingsStore::new(settings_path.clone(), crypto.clone()));
+
+        // Load preferences from saved settings (decrypt if needed). A file that
+        // can't be read is left untouched: a decrypt failure may only mean the
+        // keyring was unreachable this launch, and the file reads fine on the
+        // next one. Signing in is what replaces it.
+        let mut saved = settings_store.read().unwrap_or_else(|e| {
+            log::error!("{}; starting from defaults", SoneError::from(e));
+            None
+        });
 
         // One-shot custom-titlebar migration: existing installs had
         // `decorations: true` (native GTK chrome); silent-flip to false so
@@ -363,14 +375,8 @@ impl AppState {
                 log::info!("[migration] custom-titlebar v1: flipping decorations to false");
                 s.decorations = false;
                 s.titlebar_migration_v1 = true;
-                if let Ok(json) = serde_json::to_string_pretty(s) {
-                    if let Ok(encrypted) = crypto.encrypt(json.as_bytes()) {
-                        if let Err(e) = fs::write(&settings_path, encrypted) {
-                            log::warn!(
-                                "[migration] failed to persist titlebar_migration_v1: {e}"
-                            );
-                        }
-                    }
+                if let Err(e) = settings_store.write(s) {
+                    log::warn!("[migration] failed to persist titlebar_migration_v1: {e}");
                 }
             }
         }
@@ -386,12 +392,8 @@ impl AppState {
                     "[migration] proxy was enabled with no host or port; disabling it \
                      so the app is not blocked by settings a previous version accepted"
                 );
-                if let Ok(json) = serde_json::to_string_pretty(s) {
-                    if let Ok(encrypted) = crypto.encrypt(json.as_bytes()) {
-                        if let Err(e) = fs::write(&settings_path, encrypted) {
-                            log::warn!("[migration] failed to persist the proxy migration: {e}");
-                        }
-                    }
+                if let Err(e) = settings_store.write(s) {
+                    log::warn!("[migration] failed to persist the proxy migration: {e}");
                 }
             }
         }
@@ -401,14 +403,10 @@ impl AppState {
             if let Ok(raw) = fs::read(&settings_path) {
                 if !crypto::is_encrypted(&raw) {
                     if let Some(ref settings) = saved {
-                        if let Ok(json) = serde_json::to_string_pretty(settings) {
-                            if let Ok(encrypted) = crypto.encrypt(json.as_bytes()) {
-                                if let Err(e) = fs::write(&settings_path, encrypted) {
-                                    log::warn!("Failed to migrate settings to encrypted: {e}");
-                                } else {
-                                    log::info!("Migrated settings.json to encrypted format");
-                                }
-                            }
+                        if let Err(e) = settings_store.write(settings) {
+                            log::warn!("Failed to migrate settings to encrypted: {e}");
+                        } else {
+                            log::info!("Migrated settings.json to encrypted format");
                         }
                     }
                 }
@@ -512,20 +510,36 @@ impl AppState {
 
         let mut tidal_client = TidalClient::new(proxied_http.clone());
         tidal_client.set_token_persist({
-            let settings_path = settings_path.clone();
-            let crypto = Arc::clone(&crypto);
+            let settings_store = Arc::clone(&settings_store);
             Arc::new(move |tokens: &AuthTokens| {
-                persist_auth_tokens(&settings_path, &crypto, tokens);
+                persist_auth_tokens(&settings_store, tokens);
             })
         });
+
+        let parallel_pages =
+            browse::parallel_pages_enabled(std::env::var("SONE_PARALLEL_PAGES").ok().as_deref());
+        log::info!(
+            "[browse] parallel pages: {}",
+            if parallel_pages { "on" } else { "off" }
+        );
+        let locale = Arc::new(std::sync::RwLock::new(language::DEFAULT_LOCALE));
+        let browse = browse::BrowseLane::new(
+            &tidal_client,
+            proxied_http.clone(),
+            locale.clone(),
+            parallel_pages,
+        );
 
         Self {
             audio_player,
             pipeline_probe,
             tidal_client: Mutex::new(tidal_client),
+            locale,
+            browse,
             proxied_http,
             host_caps: std::sync::Mutex::new(host_caps),
             settings_path,
+            settings_store,
             cache_dir,
             disk_cache,
             crypto,
@@ -554,6 +568,7 @@ impl AppState {
             overlay_handle: Mutex::new(None),
             signal_path,
             render_trial: std::sync::Mutex::new(None),
+            private_session: AtomicBool::new(false),
         }
     }
 
@@ -589,19 +604,44 @@ impl AppState {
         *caps = probed;
     }
 
+    /// Read-only view of the settings: `None` when there is no file or it
+    /// can't be read. Never change and write this back; use `update_settings`.
     pub fn load_settings(&self) -> Option<Settings> {
-        let data = fs::read(&self.settings_path).ok()?;
-        let plain = self.crypto.decrypt(&data).ok()?;
-        let text = String::from_utf8(plain).ok()?;
-        serde_json::from_str(&text).ok()
+        match self.settings_store.read() {
+            Ok(s) => s,
+            Err(e) => {
+                log::warn!("{}", SoneError::from(e));
+                None
+            }
+        }
     }
 
-    pub fn save_settings(&self, settings: &Settings) -> Result<(), SoneError> {
-        let json = serde_json::to_string_pretty(settings)?;
-        let encrypted = self.crypto.encrypt(json.as_bytes())?;
-        fs::write(&self.settings_path, encrypted)?;
-        Ok(())
+    /// The settings as stored, failing when the file exists but can't be
+    /// read, so callers never mistake a broken file for defaults.
+    pub fn read_settings(&self) -> Result<Option<Settings>, SoneError> {
+        Ok(self.settings_store.read()?)
     }
+
+    /// Change the stored settings. Refuses to write when the file can't be
+    /// read, so a failed read never replaces the user's settings.
+    pub fn update_settings<R>(&self, f: impl FnOnce(&mut Settings) -> R) -> Result<R, SoneError> {
+        self.settings_store.update(f)
+    }
+
+    /// `update_settings` for signing in, where a corrupt file is set aside and
+    /// replaced instead of blocking the login.
+    pub fn update_settings_or_reset<R>(
+        &self,
+        f: impl FnOnce(&mut Settings) -> R,
+    ) -> Result<R, SoneError> {
+        self.settings_store.update_or_reset(f)
+    }
+
+    /// Move the settings file aside, keeping it for recovery.
+    pub fn set_aside_settings(&self) -> Result<(), SoneError> {
+        self.settings_store.set_aside().map(|_| ())
+    }
+
 
     // ---- Persistent state (not cache — survives restarts) ----
 
@@ -640,6 +680,8 @@ impl AppState {
 }
 
 #[cfg(target_os = "linux")]
+mod webkit_zoom;
+#[cfg(target_os = "linux")]
 mod webview_proxy_auth;
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
@@ -670,6 +712,14 @@ pub fn run() {
                 .build(),
         )
         .setup(|app| {
+            // The main webview is already loading: this runs before the
+            // event loop turns, so ahead of the page's first style pass.
+            #[cfg(target_os = "linux")]
+            if let Some(window) = app.get_webview_window("main") {
+                let _ = window.with_webview(|webview| {
+                    webkit_zoom::disable_evaluation_time_zoom(&webview.inner());
+                });
+            }
             // Single-instance: focus existing window if launched again
             app.handle().plugin(
                 tauri_plugin_single_instance::init(|app, args, _cwd| {
@@ -692,7 +742,24 @@ pub fn run() {
                 log::warn!("Deep link registration failed: {e}");
             }
 
+            #[cfg(target_os = "linux")]
+            app.manage(tray::TrayLabelsState::default());
             app.manage(AppState::new(app.handle().clone()));
+
+            if let Some(appimage) = updater::active_appimage() {
+                if let Some(dir) = app.state::<AppState>().settings_path.parent() {
+                    updater::cleanup_previous(dir, &appimage, env!("CARGO_PKG_VERSION"));
+                }
+                updater::clear_interrupted_downloads(&appimage);
+            }
+
+            if updater::is_rehearsal_build()
+                && std::env::args_os().any(|a| a == "--self-update-now")
+            {
+                tauri::async_runtime::spawn(commands::appimage_update::self_update_now(
+                    app.handle().clone(),
+                ));
+            }
 
             if let Some(trial) = render_mode::launch_info().and_then(|i| i.trial) {
                 let deadline_ms = now_ms() + 40_000;
@@ -845,6 +912,9 @@ pub fn run() {
                     let handle = handle.clone();
                     tauri::async_runtime::spawn(async move {
                         let state = handle.state::<AppState>();
+                        if state.private_session.load(std::sync::atomic::Ordering::Relaxed) {
+                            return;
+                        }
                         state.scrobble_manager.try_scrobble_finished().await;
                         state.tidal_reporter.try_finish().await;
                     });
@@ -881,6 +951,9 @@ pub fn run() {
                     let handle = handle.clone();
                     tauri::async_runtime::spawn(async move {
                         let state = handle.state::<AppState>();
+                        if state.private_session.load(std::sync::atomic::Ordering::Relaxed) {
+                            return;
+                        }
                         state.scrobble_manager.try_scrobble_finished().await;
                         state.tidal_reporter.try_finish().await;
                     });
@@ -1023,6 +1096,9 @@ pub fn run() {
             }
         })
         .invoke_handler(tauri::generate_handler![
+            // language
+            language::get_system_languages,
+            language::set_language,
             // theme file
             theme_config::theme_file_get,
             theme_config::theme_file_set,
@@ -1062,8 +1138,13 @@ pub fn run() {
             commands::library::get_favorite_albums,
             commands::library::create_playlist,
             commands::library::update_playlist,
+            commands::library::playlist_has_custom_cover,
+            commands::library::set_playlist_cover,
             commands::library::add_track_to_playlist,
             commands::library::remove_track_from_playlist,
+            commands::library::remove_playlist_entries,
+            commands::library::restore_playlist_entries,
+            commands::library::move_playlist_entries,
             commands::library::delete_playlist,
             commands::library::get_favorite_tracks,
             commands::library::get_favorite_track_ids,
@@ -1143,6 +1224,7 @@ pub fn run() {
             commands::playback::stop_track,
             commands::playback::set_volume,
             commands::playback::get_playback_position,
+            commands::playback::is_audio_playing,
             commands::playback::seek_track,
             commands::playback::is_track_finished,
             commands::playback::save_playback_queue,
@@ -1178,12 +1260,14 @@ pub fn run() {
             commands::utility::open_log_folder,
             commands::utility::get_decorations,
             commands::utility::get_launch_tv_mode,
+            commands::utility::get_webkit_version,
             commands::utility::set_decorations,
             #[cfg(target_os = "linux")]
             window_state::is_window_fullscreen,
             commands::utility::get_volume_normalization,
             commands::utility::set_volume_normalization,
             commands::utility::update_tray_tooltip,
+            commands::utility::set_tray_labels,
             commands::utility::get_exclusive_mode,
             commands::utility::set_exclusive_mode,
             commands::utility::get_bit_perfect,
@@ -1202,6 +1286,8 @@ pub fn run() {
             commands::utility::set_discord_rpc,
             commands::utility::get_report_plays,
             commands::utility::set_report_plays,
+            commands::utility::get_private_session,
+            commands::utility::set_private_session,
             commands::utility::get_discord_status_text,
             commands::utility::set_discord_status_text,
             commands::utility::install_current_webview_proxy_auth,
@@ -1211,6 +1297,7 @@ pub fn run() {
             commands::utility::test_proxy_connection,
             commands::utility::probe_proxy_reachability,
             commands::utility::set_idle_inhibit,
+            commands::utility::report_user_activity,
             // mcp
             commands::mcp::mcp_get_connection_info,
             commands::mcp::mcp_publish_state,
@@ -1227,6 +1314,11 @@ pub fn run() {
             commands::utility::refresh_signal_path,
             // updates
             commands::updates::check_for_update,
+            commands::updates::get_update_check_on_launch,
+            commands::updates::set_update_check_on_launch,
+            commands::updates::get_appimage_updater_active,
+            commands::appimage_update::install_appimage_update,
+            commands::appimage_update::restart_after_update,
             // rendering
             commands::render::get_render_status,
             commands::render::set_render_mode,
@@ -1253,6 +1345,10 @@ pub fn run() {
                 state.discord.send(crate::discord::DiscordCommand::Disconnect);
                 tauri::async_runtime::block_on(async {
                     state.idle_inhibitor.lock().await.uninhibit().await;
+                    if state.private_session.load(std::sync::atomic::Ordering::Relaxed) {
+                        state.scrobble_manager.cancel_current().await;
+                        state.tidal_reporter.drop_current().await;
+                    }
                     state.scrobble_manager.flush().await;
                     state.tidal_reporter.flush().await;
                 });
@@ -1274,5 +1370,12 @@ mod settings_tests {
         assert!(Settings::default().report_plays);
         let upgraded: Settings = serde_json::from_str("{}").unwrap();
         assert!(upgraded.report_plays);
+    }
+
+    #[test]
+    fn settings_default_checks_on_launch() {
+        assert!(Settings::default().update_check_on_launch);
+        let upgraded: Settings = serde_json::from_str("{}").unwrap();
+        assert!(upgraded.update_check_on_launch);
     }
 }

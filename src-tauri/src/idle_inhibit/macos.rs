@@ -9,6 +9,9 @@ use objc2_core_foundation::CFString;
 
 use super::LatestOnly;
 
+/// kIOPMUserActiveLocal
+const USER_ACTIVE_LOCAL: u32 = 0;
+
 /// kIOPMAssertionLevelOn
 const ASSERTION_LEVEL_ON: u32 = 255;
 
@@ -18,6 +21,11 @@ extern "C" {
         assertion_type: *const CFString,
         assertion_level: u32,
         assertion_name: *const CFString,
+        assertion_id: *mut u32,
+    ) -> i32;
+    fn IOPMAssertionDeclareUserActivity(
+        assertion_name: *const CFString,
+        user_type: u32,
         assertion_id: *mut u32,
     ) -> i32;
     fn IOPMAssertionRelease(assertion_id: u32) -> i32;
@@ -65,6 +73,8 @@ pub struct IdleInhibitor {
     latest: LatestOnly,
     sleep: Option<Assertion>,
     screen: Option<Assertion>,
+    /// The id `IOPMAssertionDeclareUserActivity` renews on each call.
+    activity: u32,
 }
 
 impl IdleInhibitor {
@@ -94,6 +104,16 @@ impl IdleInhibitor {
             "PreventUserIdleDisplaySleep",
             "SONE player is on screen",
         );
+    }
+
+    /// Tells macOS the user is active, for input it can't see itself
+    /// (gamepads).
+    pub async fn report_activity(&mut self) {
+        let name = CFString::from_static_str("SONE gamepad input");
+        let status = unsafe {
+            IOPMAssertionDeclareUserActivity(&*name, USER_ACTIVE_LOCAL, &mut self.activity)
+        };
+        log::debug!("[idle_inhibit]: user activity reported: status={status:#x}");
     }
 
     /// Releases both (logout, exit).

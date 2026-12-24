@@ -1,5 +1,6 @@
 import { invoke } from "@tauri-apps/api/core";
 import type { SignalPath } from "../atoms/playback";
+import i18n from "../i18n";
 import type { RawSaveForLaterPage, SaveForLaterRef } from "../lib/saveForLater";
 import type {
   AlbumDetail,
@@ -103,6 +104,16 @@ function evictIfNeeded(requiredBytes: number): void {
 let lastNetworkErrorAt = 0;
 const NETWORK_ERROR_COOLDOWN = 30_000; // 30s between toasts
 
+/** Holds back the generic network toast for the requests failing alongside a
+ *  more specific one just shown; a later failure, such as a retry while still
+ *  offline, is toasted again. */
+export function markNetworkErrorShown(): void {
+  lastNetworkErrorAt = Math.max(
+    lastNetworkErrorAt,
+    Date.now() - NETWORK_ERROR_COOLDOWN + 5_000,
+  );
+}
+
 /** Check if an error is a network error and emit a global event (rate-limited). */
 export function checkNetworkError(err: unknown): void {
   try {
@@ -124,6 +135,7 @@ function cached<T>(
   tags: string[],
   fetcher: () => Promise<T>,
   ttl: number,
+  shouldStore: () => boolean = () => true,
 ): Promise<T> {
   const hk = hashKey(key);
   const entry = store.get(hk);
@@ -137,6 +149,7 @@ function cached<T>(
       throw err;
     })
     .then((data) => {
+      if (!shouldStore()) return data;
       // Remove stale entry if present
       if (store.has(hk)) removeEntry(hk);
       const size = estimateSize(data);
@@ -162,6 +175,33 @@ function cached<T>(
       }
       return data;
     });
+}
+
+const PAGE_TAG = "localized-page";
+let pageGeneration = 0;
+
+/** `cached` for pages the backend returns in the app's language. A page that
+ *  arrives after a language switch could be in either one, so it isn't kept. */
+function cachedPage<T>(
+  key: string,
+  tags: string[],
+  fetcher: () => Promise<T>,
+  ttl: number,
+): Promise<T> {
+  const generation = pageGeneration;
+  return cached(
+    `${key}:${i18n.language}`,
+    [...tags, PAGE_TAG],
+    fetcher,
+    ttl,
+    () => pageGeneration === generation,
+  );
+}
+
+/** Drop every page kept in the app's language, and those still loading. */
+export function clearPageCache(): void {
+  pageGeneration++;
+  invalidateCache(PAGE_TAG);
 }
 
 /** Remove all cache entries matching a tag (fast path) or key prefix (fallback). */
@@ -347,7 +387,7 @@ export async function getSuggestions(
 
 export async function getHomePage(feedType?: string): Promise<HomePageCached> {
   const slug = (feedType ?? "static").toLowerCase();
-  return cached(
+  return cachedPage(
     `home-page:${slug}`,
     ["home"],
     () => invoke<HomePageCached>("get_home_page", { feedType }),
@@ -374,7 +414,7 @@ export async function getHomePageMore(
 export async function getPageSection(
   apiPath: string,
 ): Promise<HomePageResponse> {
-  return cached(
+  return cachedPage(
     `section:${apiPath}`,
     ["home"],
     () => invoke<HomePageResponse>("get_page_section", { apiPath }),
@@ -401,11 +441,16 @@ export async function getAlbumDetail(albumId: number): Promise<AlbumDetail> {
   );
 }
 
-export async function getAlbumPage(albumId: number): Promise<AlbumPageCached> {
-  return cached(
+/** `parallel` is for pages on screen. Anything that plays or queues the tracks
+ *  leaves it off, so its requests keep the order of the clicks. */
+export async function getAlbumPage(
+  albumId: number,
+  { parallel = false }: { parallel?: boolean } = {},
+): Promise<AlbumPageCached> {
+  return cachedPage(
     `album-page:${albumId}`,
     ["album"],
-    () => invoke<AlbumPageCached>("get_album_page", { albumId }),
+    () => invoke<AlbumPageCached>("get_album_page", { albumId, parallel }),
     TTL.STATIC,
   );
 }
@@ -483,7 +528,7 @@ export async function getArtistBio(artistId: number): Promise<string> {
 }
 
 export async function getArtistPage(artistId: number): Promise<ArtistPageData> {
-  return cached(
+  return cachedPage(
     `artist-page:${artistId}`,
     ["artist"],
     async () => {
@@ -598,7 +643,8 @@ function parseArtistPageV1(json: any): ArtistPageData {
           result.topTracks = items;
         }
         result.sections.push({
-          title: title || "Popular tracks",
+          title,
+          isPopularTracks: !title,
           type: "TRACK_LIST",
           items,
           apiPath: mod?.showMore?.apiPath,
@@ -625,7 +671,7 @@ export async function getArtistViewAll(
   viewAllPath: string,
   offset: number = 0,
   limit: number = 50,
-): Promise<{ items: any[]; hasMore: boolean }> {
+): Promise<{ title?: string; items: any[]; hasMore: boolean }> {
   const fetcher = async () => {
     const raw = await invoke<any>("get_artist_view_all", {
       artistId,
@@ -635,10 +681,15 @@ export async function getArtistViewAll(
     });
     const rawItems = raw?.items || [];
     const items = rawItems.map((item: any) => item.data || item);
-    return { items, hasMore: items.length >= limit };
+    const title = raw?.title?.text ?? raw?.title;
+    return {
+      title: typeof title === "string" ? title : undefined,
+      items,
+      hasMore: items.length >= limit,
+    };
   };
   if (offset === 0) {
-    return cached(
+    return cachedPage(
       `artist-view-all:${artistId}:${viewAllPath}`,
       ["artist"],
       fetcher,
@@ -768,13 +819,20 @@ export interface MixPageResult {
   tracks: Track[];
 }
 
-export async function getMixItems(mixId: string): Promise<MixPageResult> {
-  return cached(
+/** `parallel`: see `getAlbumPage`. */
+export async function getMixItems(
+  mixId: string,
+  { parallel = false }: { parallel?: boolean } = {},
+): Promise<MixPageResult> {
+  return cachedPage(
     `mix-page:${mixId}`,
     ["mix-page"],
     async () => {
       try {
-        return await invoke<MixPageResult>("get_mix_items", { mixId });
+        return await invoke<MixPageResult>("get_mix_items", {
+          mixId,
+          parallel,
+        });
       } catch (error: any) {
         console.error("Failed to get mix items:", error);
         throw error;
@@ -1178,7 +1236,10 @@ export async function updateProfileMeta(
   await invoke("update_profile_meta", { artistId, name, handle, dryRun });
 }
 
-export async function updateProfileBio(bioId: string, text: string): Promise<void> {
+export async function updateProfileBio(
+  bioId: string,
+  text: string,
+): Promise<void> {
   await invoke("update_profile_bio", { bioId, text });
 }
 
@@ -1198,6 +1259,21 @@ export async function uploadProfilePicture(
 
 export async function deleteProfilePicture(artistId: number): Promise<void> {
   await invoke("delete_profile_picture", { artistId });
+}
+
+export async function playlistHasCustomCover(
+  playlistId: string,
+): Promise<boolean> {
+  return invoke<boolean>("playlist_has_custom_cover", { playlistId });
+}
+
+/** Sets the playlist's cover, or goes back to the automatic one on null.
+ *  Resolves with the new image id, or null if it hasn't shown up yet. */
+export async function setPlaylistCover(
+  playlistId: string,
+  imageB64: string | null,
+): Promise<string | null> {
+  return invoke<string | null>("set_playlist_cover", { playlistId, imageB64 });
 }
 
 // ==================== Auth helpers (never cached) ====================
@@ -1243,7 +1319,10 @@ export async function hasPkceDefaults(): Promise<boolean> {
 
 /** `zoom` (TV mode): open the sign-in window maximized, its page scaled. */
 export async function startPkceLoginWindow(zoom?: number): Promise<void> {
-  return invoke("start_pkce_login_window", { zoom: zoom ?? null });
+  return invoke("start_pkce_login_window", {
+    title: i18n.t("auth:loginWindowTitle"),
+    zoom: zoom ?? null,
+  });
 }
 
 export async function startPkceBrowserLogin(): Promise<

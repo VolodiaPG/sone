@@ -5,6 +5,10 @@ import { isMac } from "../lib/platform";
 export const drawerOpenAtom = atom(false);
 export const drawerTabAtom = atom<string>("queue");
 export const maximizedPlayerAtom = atom(false);
+/** The drawer stays mounted while closed; this says whether anyone can see it. */
+export const drawerShowingAtom = atom(
+  (get) => get(drawerOpenAtom) && !get(maximizedPlayerAtom),
+);
 export const maximizedLyricsAtom = atom(false);
 export const sidebarCollapsedAtom = atom(false);
 export const miniplayerOpenAtom = atom(false);
@@ -31,3 +35,9 @@ export const hideTitleBarAtom = atom(
 // now-playing art; falls back to static art when off or unavailable. Default ON.
 // Frontend-only preference (localStorage).
 export const videoCoversAtom = atomWithStorage("sone.videoCovers.v1", true);
+
+/** Selection pills on screen; toasts lift above them while any is. */
+export const selectionPillsAtom = atom(0);
+
+/** Songs are being dragged to a new place in a list. */
+export const rowDragActiveAtom = atom(false);

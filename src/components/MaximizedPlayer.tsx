@@ -11,6 +11,7 @@ import {
   Mic2,
 } from "lucide-react";
 import { useState, useEffect, useRef, useCallback, memo } from "react";
+import { useTranslation } from "react-i18next";
 import { useAtomValue, useSetAtom, useAtom, useStore } from "jotai";
 import {
   currentTrackAtom,
@@ -221,6 +222,7 @@ const MaxTransportBar = memo(function MaxTransportBar({
   isDark: boolean;
   bgBaseRgb: string;
 }) {
+  const { t } = useTranslation(["player", "common"]);
   const isPlaying = useAtomValue(isPlayingAtom);
   const [repeatMode, setRepeatMode] = useAtom(repeatAtom);
 
@@ -343,7 +345,7 @@ const MaxTransportBar = memo(function MaxTransportBar({
                 ? "text-th-accent"
                 : "text-th-text-faint hover:text-th-text-primary"
             }`}
-            title="Lyrics"
+            title={t("common:lyrics")}
           >
             <Mic2 size={18} strokeWidth={2} />
             {showLyrics && (
@@ -358,7 +360,7 @@ const MaxTransportBar = memo(function MaxTransportBar({
           <button
             onClick={() => setMaximized(false)}
             className="text-th-text-faint hover:text-th-text-primary transition-colors duration-150"
-            title="Exit fullscreen"
+            title={t("fullscreen.exit")}
           >
             <Minimize2 size={18} strokeWidth={2} />
           </button>
@@ -372,15 +374,27 @@ const MaxTransportBar = memo(function MaxTransportBar({
 // All sync updates use direct DOM manipulation — zero React re-renders during playback.
 
 // Responsive tiers: small (<1600px), medium (default), large (≥2560px)
+function tierForWidth(w: number): Tier {
+  if (w > 2560) return "lg";
+  if (w < 1600) return "sm";
+  return "md";
+}
+
 function getLyricsTier() {
   const zoom = parseFloat(document.documentElement.style.zoom || "1");
-  const w = window.innerWidth / zoom;
-  if (w > 2560) return "lg" as const;
-  if (w < 1600) return "sm" as const;
-  return "md" as const;
+  return tierForWidth(window.innerWidth / zoom);
+}
+
+// Cover, title and buttons ignore zoom when picking a tier, so zooming in only
+// ever makes the text bigger and the cover smaller.
+function getArtTier() {
+  return tierForWidth(window.innerWidth);
 }
 
 type Tier = "sm" | "md" | "lg";
+
+// One cover cap for every tier, so changing zoom never makes the cover jump.
+const ART_MAX = 1200;
 
 const TIER_CONFIG = {
   sm: {
@@ -390,7 +404,6 @@ const TIER_CONFIG = {
     gap: 64,
     artSize: "55vmin",
     artSizeSolo: "65vmin",
-    artMax: 500,
     titleSize: 20,
     artistSize: 14,
     iconSize: 20,
@@ -402,7 +415,6 @@ const TIER_CONFIG = {
     gap: 160,
     artSize: "70vmin",
     artSizeSolo: "80vmin",
-    artMax: 800,
     titleSize: 28,
     artistSize: 18,
     iconSize: 26,
@@ -414,7 +426,6 @@ const TIER_CONFIG = {
     gap: 224,
     artSize: "75vmin",
     artSizeSolo: "85vmin",
-    artMax: 1200,
     titleSize: 38,
     artistSize: 24,
     iconSize: 34,
@@ -425,14 +436,17 @@ const ACTIVE_CLS = "text-th-text-primary font-black";
 const PAST_CLS = "text-th-text-primary opacity-30";
 const FUTURE_CLS = "text-th-text-primary opacity-40";
 
+const LYRICS_FADE =
+  "linear-gradient(to bottom, transparent 0%, black 50%, transparent 100%)";
+
 function getLineBaseCls(tier: Tier) {
   return `${TIER_CONFIG[tier].fontCls} font-semibold transition-[color,opacity,transform] duration-500 ease-out origin-left`;
 }
 
-function useLyricsTier() {
-  const [tier, setTier] = useState<Tier>(getLyricsTier);
+function useLyricsTier(getTier: () => Tier = getLyricsTier) {
+  const [tier, setTier] = useState<Tier>(getTier);
   useEffect(() => {
-    const update = () => setTier(getLyricsTier());
+    const update = () => setTier(getTier());
     window.addEventListener("resize", update);
     // Re-check when zoom changes via MutationObserver on style attribute
     const obs = new MutationObserver(update);
@@ -444,7 +458,7 @@ function useLyricsTier() {
       window.removeEventListener("resize", update);
       obs.disconnect();
     };
-  }, []);
+  }, [getTier]);
   return tier;
 }
 
@@ -456,6 +470,7 @@ const MaximizedLyrics = memo(function MaximizedLyrics({
   const currentTrack = useAtomValue(currentTrackAtom);
   const isPlaying = useAtomValue(isPlayingAtom);
 
+  const { t } = useTranslation("player");
   const [lrcLines, setLrcLines] = useState<LrcLine[]>([]);
   const [loading, setLoading] = useState(true);
   const [hasLyrics, setHasLyrics] = useState(false);
@@ -580,10 +595,8 @@ const MaximizedLyrics = memo(function MaximizedLyrics({
       <div
         className="relative h-full overflow-hidden"
         style={{
-          maskImage:
-            "linear-gradient(to bottom, transparent 0%, black 50%, black 80%, transparent 100%)",
-          WebkitMaskImage:
-            "linear-gradient(to bottom, transparent 0%, black 50%, black 80%, transparent 100%)",
+          maskImage: LYRICS_FADE,
+          WebkitMaskImage: LYRICS_FADE,
         }}
       >
         <div className="h-1/2 shrink-0" />
@@ -611,7 +624,7 @@ const MaximizedLyrics = memo(function MaximizedLyrics({
     return (
       <div className="flex flex-col items-center justify-center h-full text-th-text-disabled">
         <Mic2 size={40} className="mb-3" />
-        <p className="text-sm">No synced lyrics available</p>
+        <p className="text-sm">{t("lyrics.notSynced")}</p>
       </div>
     );
   }
@@ -622,10 +635,8 @@ const MaximizedLyrics = memo(function MaximizedLyrics({
       className="relative h-full overflow-y-auto pointer-events-none no-scrollbar"
       dir={isRtl ? "rtl" : "ltr"}
       style={{
-        maskImage:
-          "linear-gradient(to bottom, transparent 0%, black 50%, black 80%, transparent 100%)",
-        WebkitMaskImage:
-          "linear-gradient(to bottom, transparent 0%, black 50%, black 80%, transparent 100%)",
+        maskImage: LYRICS_FADE,
+        WebkitMaskImage: LYRICS_FADE,
       }}
     >
       <div className="h-1/2 shrink-0" />
@@ -647,7 +658,7 @@ const MaximizedLyrics = memo(function MaximizedLyrics({
             className="text-[11px] text-th-text-primary opacity-20 mt-4"
             style={{ lineHeight: `${lh}px` }}
           >
-            Lyrics provided by {provider}
+            {t("lyrics.providedBy", { provider })}
           </p>
         )}
       </div>
@@ -695,6 +706,7 @@ export default function MaximizedPlayer() {
   const isLiked = currentTrack ? favoriteTrackIds.has(currentTrack.id) : false;
   const showLyrics = useAtomValue(maximizedLyricsAtom);
   const lyricsTier = useLyricsTier();
+  const artTier = useLyricsTier(getArtTier);
 
   const toggleLike = useCallback(async () => {
     if (!currentTrack) return;
@@ -808,7 +820,7 @@ export default function MaximizedPlayer() {
       role="dialog"
       aria-modal="true"
       onMouseMove={resetHideTimer}
-      className={`fixed inset-0 z-[9999] flex flex-col items-center justify-center select-none ${controlsVisible ? "cursor-default" : "cursor-none"}`}
+      className={`fixed inset-0 z-[9999] flex flex-col items-center justify-center pt-24 pb-32 select-none ${controlsVisible ? "cursor-default" : "cursor-none"}`}
       style={{ backgroundColor: isDark ? "#000" : `rgb(${bgBaseRgb})` }}
     >
       {/* Blurred album art background — pre-rendered to canvas once, zero per-frame cost */}
@@ -826,8 +838,8 @@ export default function MaximizedPlayer() {
 
       {/* Center content — single column (art centered) or two-column (art + lyrics) */}
       <div
-        className={`relative z-10 flex items-center ${
-          showLyrics ? "w-full" : "flex-col gap-5"
+        className={`relative z-10 flex h-full items-center ${
+          showLyrics ? "w-full" : "flex-col justify-center"
         }`}
         style={
           showLyrics
@@ -841,22 +853,23 @@ export default function MaximizedPlayer() {
       >
         {/* Left: album art + track info + actions */}
         <div
-          className={`flex flex-col items-center gap-7 ${
+          className={`flex max-h-full min-h-0 flex-col items-center gap-7 ${
             showLyrics ? "flex-shrink-0" : ""
           }`}
         >
           {/* Large album art */}
           <div
-            className={`aspect-square rounded-lg transition-[filter] duration-700 ease-out ${
+            className={`aspect-square min-h-0 rounded-lg transition-[filter] duration-700 ease-out ${
               hiResReady || animatedCover
                 ? "shadow-none"
                 : "blur-[12px] shadow-2xl shadow-black/60"
             }`}
             style={{
-              width: showLyrics
-                ? TIER_CONFIG[lyricsTier].artSize
-                : TIER_CONFIG[lyricsTier].artSizeSolo,
-              maxWidth: TIER_CONFIG[lyricsTier].artMax,
+              height: `min(${
+                showLyrics
+                  ? TIER_CONFIG[artTier].artSize
+                  : TIER_CONFIG[artTier].artSizeSolo
+              }, ${ART_MAX}px)`,
             }}
           >
             {animatedCover ? (
@@ -881,18 +894,18 @@ export default function MaximizedPlayer() {
 
           {/* Track info */}
           <div
-            className="flex flex-col items-center gap-1 w-full"
+            className="flex flex-col items-center gap-1 w-full shrink-0"
             style={{
               width: showLyrics
-                ? TIER_CONFIG[lyricsTier].artSize
-                : TIER_CONFIG[lyricsTier].artSizeSolo,
-              maxWidth: TIER_CONFIG[lyricsTier].artMax,
+                ? TIER_CONFIG[artTier].artSize
+                : TIER_CONFIG[artTier].artSizeSolo,
+              maxWidth: ART_MAX,
             }}
           >
             <div className="flex items-center justify-center gap-2 max-w-full">
               <span
                 className="text-th-text-primary font-bold truncate"
-                style={{ fontSize: TIER_CONFIG[lyricsTier].titleSize }}
+                style={{ fontSize: TIER_CONFIG[artTier].titleSize }}
               >
                 {getTrackDisplayTitle(currentTrack)}
               </span>
@@ -901,14 +914,14 @@ export default function MaximizedPlayer() {
             </div>
             <span
               className={`${isDark ? "text-th-text-muted" : "text-th-text-secondary"} truncate max-w-full`}
-              style={{ fontSize: TIER_CONFIG[lyricsTier].artistSize }}
+              style={{ fontSize: TIER_CONFIG[artTier].artistSize }}
             >
               {getTrackArtistDisplay(currentTrack)}
             </span>
           </div>
 
           {/* Favorite + context menu */}
-          <div className="flex items-center gap-3">
+          <div className="flex shrink-0 items-center gap-3">
             <button
               onClick={toggleLike}
               className={`transition-[color,transform] duration-200 active:scale-90 ${
@@ -918,7 +931,7 @@ export default function MaximizedPlayer() {
               }`}
             >
               <Heart
-                size={TIER_CONFIG[lyricsTier].iconSize}
+                size={TIER_CONFIG[artTier].iconSize}
                 fill={isLiked ? "currentColor" : "none"}
                 strokeWidth={isLiked ? 0 : 2}
               />
@@ -928,14 +941,14 @@ export default function MaximizedPlayer() {
               onClick={() => setContextMenuTrack(currentTrack)}
               className={`${isDark ? "text-th-text-faint" : "text-th-text-secondary"} hover:text-th-text-primary transition-colors duration-150`}
             >
-              <MoreHorizontal size={TIER_CONFIG[lyricsTier].iconSize} />
+              <MoreHorizontal size={TIER_CONFIG[artTier].iconSize} />
             </button>
           </div>
         </div>
 
         {/* Right: Lyrics panel (only when toggled on) */}
         {showLyrics && (
-          <div className="flex-1 h-[80vmin] max-h-[1000px] pointer-events-none">
+          <div className="flex-1 h-[80vmin] max-h-[min(1000px,100%)] pointer-events-none">
             <MaximizedLyrics tier={lyricsTier} />
           </div>
         )}

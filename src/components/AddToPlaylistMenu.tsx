@@ -1,6 +1,7 @@
 import { Plus, Search, X, Loader2 } from "lucide-react";
 import { useState, useRef, useEffect, useCallback } from "react";
 import { useAtom, useSetAtom, useAtomValue } from "jotai";
+import { useTranslation } from "react-i18next";
 import { useToast } from "../contexts/ToastContext";
 import {
   getRecentPlaylistIds,
@@ -10,14 +11,16 @@ import {
 } from "../hooks/usePlaylists";
 import { allPlaylistsAtom, addedToFolderAtom } from "../atoms/playlists";
 import { authTokensAtom } from "../atoms/auth";
-import { getAllPlaylists } from "../api/tidal";
+import { getAllPlaylists, playlistHasCustomCover } from "../api/tidal";
 import { useContextMenu } from "../hooks/useContextMenu";
 import { useEscapeDismiss } from "../hooks/useEscapeDismiss";
 import { DISMISS_PRIORITY } from "../lib/dismissStack";
 import { type Playlist, getTidalImageUrl } from "../types";
 import { playlistCountLabel } from "../utils/itemHelpers";
 import TidalImage from "./TidalImage";
+import AvatarCropper from "./AvatarCropper";
 import MenuPortal from "./MenuPortal";
+import PlaylistCoverField from "./PlaylistCoverField";
 import Toggle from "./Toggle";
 
 // ─── Public API ────────────────────────────────────────────────
@@ -43,10 +46,6 @@ function skippedIds(requested: number[], added: number[]): number[] {
   });
 }
 
-function tracksLabel(n: number): string {
-  return n === 1 ? "1 track" : `${n} tracks`;
-}
-
 // ─── Create-playlist modal ─────────────────────────────────────
 
 export function CreatePlaylistModal({
@@ -58,6 +57,7 @@ export function CreatePlaylistModal({
   onClose: () => void;
   onCreated: (playlist: Playlist) => void;
 }) {
+  const { t } = useTranslation(["menus", "common"]);
   const { createPlaylist, addTracksToPlaylist } = usePlaylists();
   const { showToast } = useToast();
 
@@ -89,10 +89,10 @@ export function CreatePlaylistModal({
         await addTracksToPlaylist(playlist.uuid, trackIds, "ADD");
       }
       pushRecentPlaylistId(playlist.uuid);
-      showToast(`Created playlist "${title.trim()}"`);
+      showToast(t("playlistForm.created", { title: title.trim() }));
       onCreated(playlist);
     } catch {
-      setError("Failed to create playlist");
+      setError(t("playlistForm.createFailed"));
       setSaving(false);
     }
   }, [
@@ -105,6 +105,7 @@ export function CreatePlaylistModal({
     trackIds,
     showToast,
     onCreated,
+    t,
   ]);
 
   return (
@@ -127,7 +128,7 @@ export function CreatePlaylistModal({
         {/* Header */}
         <div className="flex items-center justify-between px-6 pt-6 pb-4">
           <h2 className="text-[18px] font-semibold text-th-text-primary">
-            Create playlist
+            {t("common:createPlaylist")}
           </h2>
           <button
             className="p-1 text-th-text-muted hover:text-th-text-primary rounded-full transition-colors"
@@ -144,7 +145,7 @@ export function CreatePlaylistModal({
             <input
               ref={titleRef}
               type="text"
-              placeholder="Title"
+              placeholder={t("playlistForm.title")}
               value={title}
               onChange={(e) => setTitle(e.target.value)}
               disabled={saving}
@@ -155,7 +156,7 @@ export function CreatePlaylistModal({
           {/* Description textarea */}
           <div>
             <textarea
-              placeholder="Write a description"
+              placeholder={t("playlistForm.description")}
               value={description}
               onChange={(e) => {
                 if (e.target.value.length <= DESC_MAX_LEN)
@@ -167,7 +168,10 @@ export function CreatePlaylistModal({
             />
             <div className="text-right mt-1">
               <span className="text-[12px] text-th-text-faint">
-                {description.length}/{DESC_MAX_LEN} characters
+                {t("playlistForm.characters", {
+                  used: description.length,
+                  count: DESC_MAX_LEN,
+                })}
               </span>
             </div>
           </div>
@@ -176,11 +180,10 @@ export function CreatePlaylistModal({
           <div className="flex items-center justify-between py-1">
             <div className="min-w-0">
               <p className="text-[13px] font-semibold text-th-text-primary">
-                Make it public
+                {t("playlistForm.makePublic")}
               </p>
               <p className="text-[11px] text-th-text-muted">
-                Your playlist will be visible on your Profile and accessible by
-                anyone.
+                {t("playlistForm.makePublicHint")}
               </p>
             </div>
             <button
@@ -204,7 +207,7 @@ export function CreatePlaylistModal({
             className="px-6 py-2.5 bg-th-accent text-th-on-accent text-[14px] font-semibold rounded-full hover:bg-th-accent-hover disabled:opacity-40 disabled:cursor-not-allowed transition-colors flex items-center gap-2"
           >
             {saving && <Loader2 size={16} className="animate-spin" />}
-            Save
+            {t("common:save")}
           </button>
         </div>
       </div>
@@ -223,12 +226,15 @@ export function EditPlaylistModal({
     uuid: string;
     title: string;
     description?: string;
+    image?: string;
     accessType?: string;
   };
   onClose: () => void;
+  /** The name, description or visibility was saved. */
   onUpdated: (playlist: Playlist) => void;
 }) {
-  const { updatePlaylist } = usePlaylists();
+  const { t } = useTranslation(["menus", "common"]);
+  const { updatePlaylist, updatePlaylistCover } = usePlaylists();
   const { showToast } = useToast();
 
   const [title, setTitle] = useState(playlist.title);
@@ -237,12 +243,58 @@ export function EditPlaylistModal({
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const titleRef = useRef<HTMLInputElement>(null);
+  // See PlaylistCoverField's `pick`.
+  const [cover, setCover] = useState<string | null | undefined>(undefined);
+  const [hasCustomCover, setHasCustomCover] = useState(false);
+  const [cropSrc, setCropSrc] = useState<string | null>(null);
+  const openRef = useRef(true);
 
   useEffect(() => {
     titleRef.current?.focus();
+    openRef.current = true;
+    return () => {
+      openRef.current = false;
+    };
   }, []);
 
-  useEscapeDismiss(true, onClose, DISMISS_PRIORITY.contextMenu);
+  useEffect(() => {
+    let cancelled = false;
+    playlistHasCustomCover(playlist.uuid)
+      .then((custom) => {
+        if (!cancelled) setHasCustomCover(custom);
+      })
+      .catch(() => {});
+    return () => {
+      cancelled = true;
+    };
+  }, [playlist.uuid]);
+
+  useEffect(() => {
+    if (!cropSrc) return;
+    return () => URL.revokeObjectURL(cropSrc);
+  }, [cropSrc]);
+
+  const cancelCrop = () => setCropSrc(null);
+  useEscapeDismiss(
+    true,
+    cropSrc ? cancelCrop : onClose,
+    DISMISS_PRIORITY.contextMenu,
+  );
+
+  const handleFile = (file: File) => {
+    setError(null);
+    const url = URL.createObjectURL(file);
+    const probe = new Image();
+    probe.onload = () => {
+      if (openRef.current) setCropSrc(url);
+      else URL.revokeObjectURL(url);
+    };
+    probe.onerror = () => {
+      URL.revokeObjectURL(url);
+      setError(t("playlistCover.openFailed"));
+    };
+    probe.src = url;
+  };
 
   const handleSave = useCallback(async () => {
     if (!title.trim() || saving) return;
@@ -255,22 +307,57 @@ export function EditPlaylistModal({
         description.trim(),
         isPublic ? "PUBLIC" : "UNLISTED",
       );
-      showToast(`Updated playlist "${title.trim()}"`);
       onUpdated(updated);
     } catch {
-      setError("Failed to update playlist");
+      setError(t("playlistForm.updateFailed"));
       setSaving(false);
+      return;
     }
+    if (cover !== undefined) {
+      try {
+        await updatePlaylistCover(playlist.uuid, cover);
+      } catch {
+        const message = cover
+          ? t("playlistCover.uploadFailed")
+          : t("playlistCover.removeFailed");
+        if (openRef.current) setError(message);
+        else showToast(message, "error");
+        setSaving(false);
+        return;
+      }
+    }
+    showToast(t("playlistForm.updated", { title: title.trim() }));
+    if (openRef.current) onClose();
   }, [
     title,
     description,
     isPublic,
     saving,
+    cover,
     updatePlaylist,
+    updatePlaylistCover,
     playlist.uuid,
     showToast,
     onUpdated,
+    t,
+    onClose,
   ]);
+
+  if (cropSrc) {
+    return (
+      <AvatarCropper
+        imageSrc={cropSrc}
+        title={t("playlistCover.crop")}
+        hint={t("playlistCover.cropHint")}
+        confirmLabel={t("playlistCover.use")}
+        onCancel={cancelCrop}
+        onConfirm={(jpeg) => {
+          setCover(jpeg);
+          setCropSrc(null);
+        }}
+      />
+    );
+  }
 
   return (
     <div
@@ -282,14 +369,14 @@ export function EditPlaylistModal({
         onClick={onClose}
       />
       <div
-        className="relative w-full max-w-[520px] bg-th-surface rounded-xl shadow-2xl border border-th-modal-edge overflow-hidden mx-4"
+        className="relative w-full max-w-[640px] bg-th-surface rounded-xl shadow-2xl border border-th-modal-edge overflow-hidden mx-4"
         style={{ animation: "slideUp 0.2s ease-out" }}
         onClick={(e) => e.stopPropagation()}
       >
         {/* Header */}
         <div className="flex items-center justify-between px-6 pt-6 pb-4">
           <h2 className="text-[18px] font-semibold text-th-text-primary">
-            Edit playlist
+            {t("common:editPlaylist")}
           </h2>
           <button
             className="p-1 text-th-text-muted hover:text-th-text-primary rounded-full transition-colors"
@@ -301,33 +388,44 @@ export function EditPlaylistModal({
 
         {/* Body */}
         <div className="px-6 pb-2 flex flex-col gap-4">
-          <div>
-            <input
-              ref={titleRef}
-              type="text"
-              placeholder="Title"
-              value={title}
-              onChange={(e) => setTitle(e.target.value)}
+          <div className="flex flex-col sm:flex-row gap-5">
+            <PlaylistCoverField
+              image={playlist.image}
+              pick={cover}
+              canRemove={!!cover || (hasCustomCover && cover !== null)}
               disabled={saving}
-              className="w-full bg-transparent text-th-text-primary text-[15px] px-4 py-3.5 rounded-lg border border-th-inset-hover focus:border-th-text-faint focus:outline-none placeholder-th-text-faint transition-colors"
+              onFile={handleFile}
+              onRemove={() => setCover(hasCustomCover ? null : undefined)}
             />
-          </div>
-          <div>
-            <textarea
-              placeholder="Write a description"
-              value={description}
-              onChange={(e) => {
-                if (e.target.value.length <= 500)
-                  setDescription(e.target.value);
-              }}
-              disabled={saving}
-              rows={4}
-              className="w-full bg-transparent text-th-text-primary text-[14px] px-4 py-3 rounded-lg border border-th-inset-hover focus:border-th-text-faint focus:outline-none placeholder-th-text-faint resize-none transition-colors"
-            />
-            <div className="text-right mt-1">
-              <span className="text-[12px] text-th-text-faint">
-                {description.length}/500 characters
-              </span>
+            <div className="flex-1 min-w-0">
+              {/* As tall as the cover, so their edges line up. */}
+              <div className="h-44 flex flex-col gap-4">
+                <input
+                  ref={titleRef}
+                  type="text"
+                  placeholder={t("playlistForm.title")}
+                  value={title}
+                  onChange={(e) => setTitle(e.target.value)}
+                  disabled={saving}
+                  className="w-full bg-transparent text-th-text-primary text-[15px] px-4 py-3.5 rounded-lg border border-th-inset-hover focus:border-th-text-faint focus:outline-none placeholder-th-text-faint transition-colors"
+                />
+                <textarea
+                  placeholder={t("playlistForm.description")}
+                  value={description}
+                  onChange={(e) => {
+                    if (e.target.value.length <= DESC_MAX_LEN)
+                      setDescription(e.target.value);
+                  }}
+                  disabled={saving}
+                  className="flex-1 min-h-0 w-full bg-transparent text-th-text-primary text-[14px] px-4 py-3 rounded-lg border border-th-inset-hover focus:border-th-text-faint focus:outline-none placeholder-th-text-faint resize-none transition-colors"
+                />
+              </div>
+              <div className="text-right mt-2 text-[12px] leading-5 text-th-text-faint">
+                {t("playlistForm.characters", {
+                  used: description.length,
+                  count: DESC_MAX_LEN,
+                })}
+              </div>
             </div>
           </div>
 
@@ -335,11 +433,10 @@ export function EditPlaylistModal({
           <div className="flex items-center justify-between py-1">
             <div className="min-w-0">
               <p className="text-[13px] font-semibold text-th-text-primary">
-                Make it public
+                {t("playlistForm.makePublic")}
               </p>
               <p className="text-[11px] text-th-text-muted">
-                Your playlist will be visible on your Profile and accessible by
-                anyone.
+                {t("playlistForm.makePublicHint")}
               </p>
             </div>
             <button
@@ -362,7 +459,7 @@ export function EditPlaylistModal({
             className="px-6 py-2.5 bg-th-accent text-th-on-accent text-[14px] font-semibold rounded-full hover:bg-th-accent-hover disabled:opacity-40 disabled:cursor-not-allowed transition-colors flex items-center gap-2"
           >
             {saving && <Loader2 size={16} className="animate-spin" />}
-            Save
+            {saving && cover ? t("playlistCover.uploading") : t("common:save")}
           </button>
         </div>
       </div>
@@ -378,6 +475,7 @@ export default function AddToPlaylistMenu({
   placement,
   onClose,
 }: AddToPlaylistMenuProps) {
+  const { t } = useTranslation(["menus", "common"]);
   const { addTracksToPlaylist } = usePlaylists();
   const { showToast } = useToast();
   const setAddedToFolder = useSetAtom(addedToFolderAtom);
@@ -473,8 +571,11 @@ export default function AddToPlaylistMenu({
         if (skipped.length === 0) {
           showToast(
             trackIds.length > 1
-              ? `Added ${trackIds.length} tracks to "${label}"`
-              : `Added to "${label}"`,
+              ? t("playlistPicker.addedTracksTo", {
+                  count: trackIds.length,
+                  playlist: label,
+                })
+              : t("playlistPicker.addedTo", { playlist: label }),
           );
         } else {
           const addDuplicates = async () => {
@@ -482,26 +583,36 @@ export default function AddToPlaylistMenu({
               await addTracksToPlaylist(playlist.uuid, skipped, "ADD");
               showToast(
                 trackIds.length > 1
-                  ? `Added ${tracksLabel(skipped.length)} again to "${label}"`
-                  : `Added to "${label}" again`,
+                  ? t("playlistPicker.addedTracksAgain", {
+                      count: skipped.length,
+                      playlist: label,
+                    })
+                  : t("playlistPicker.addedAgain", { playlist: label }),
               );
             } catch {
               showToast(
-                skipped.length > 1
-                  ? "Failed to add tracks"
-                  : "Failed to add track",
+                t("common:addTracksFailed", { count: skipped.length }),
                 "error",
               );
             }
           };
           showToast(
             added.length === 0
-              ? `Already in "${label}"`
-              : `Added ${tracksLabel(added.length)} to "${label}" · ${skipped.length} already there`,
+              ? t("playlistPicker.alreadyIn", { playlist: label })
+              : t("playlistPicker.addedSomeTo", {
+                  count: added.length,
+                  playlist: label,
+                  alreadyThere: t("playlistPicker.alreadyThere", {
+                    count: skipped.length,
+                  }),
+                }),
             "info",
             DUPLICATE_TOAST_MS,
             {
-              label: added.length === 0 ? "Add anyway" : "Add them too",
+              label:
+                added.length === 0
+                  ? t("playlistPicker.addAnyway")
+                  : t("playlistPicker.addThemToo"),
               onClick: addDuplicates,
             },
           );
@@ -510,14 +621,12 @@ export default function AddToPlaylistMenu({
         // Reset so next open re-fetches all playlists
         setAllPlaylists([]);
       } catch {
-        setError(
-          trackIds.length > 1 ? "Failed to add tracks" : "Failed to add track",
-        );
+        setError(t("common:addTracksFailed", { count: trackIds.length }));
       } finally {
         setAddingTo(null);
       }
     },
-    [addTracksToPlaylist, trackIds, onClose, showToast],
+    [addTracksToPlaylist, trackIds, onClose, showToast, t],
   );
 
   // ── Playlist rows ──
@@ -536,12 +645,12 @@ export default function AddToPlaylistMenu({
         <span className="text-[14px] text-th-text-secondary truncate pr-3 group-hover/row:text-th-text-primary transition-colors">
           {playlist.title}
         </span>
-        <div className="shrink-0 w-5 flex items-center justify-center">
+        <div className="shrink-0 min-w-5 flex items-center justify-center">
           {isAdding ? (
             <Loader2 size={16} className="text-th-text-muted animate-spin" />
           ) : isAdded ? (
-            <span className="text-th-accent text-[11px] font-semibold">
-              Added
+            <span className="-mx-2 whitespace-nowrap text-th-accent text-[11px] font-semibold">
+              {t("playlistPicker.added")}
             </span>
           ) : (
             <Plus
@@ -586,17 +695,17 @@ export default function AddToPlaylistMenu({
                   playlist.numberOfTracks,
                   playlist.numberOfVideos,
                 )
-              : "Playlist"}
+              : t("common:media.playlist")}
           </span>
         </div>
 
         {/* Action */}
-        <div className="shrink-0 w-5 flex items-center justify-center">
+        <div className="shrink-0 min-w-5 flex items-center justify-center">
           {isAdding ? (
             <Loader2 size={16} className="text-th-text-muted animate-spin" />
           ) : isAdded ? (
-            <span className="text-th-accent text-[11px] font-semibold">
-              Added
+            <span className="-mx-2 whitespace-nowrap text-th-accent text-[11px] font-semibold">
+              {t("playlistPicker.added")}
             </span>
           ) : (
             <Plus
@@ -633,7 +742,7 @@ export default function AddToPlaylistMenu({
                 <input
                   ref={searchRef}
                   type="text"
-                  placeholder="Find a playlist"
+                  placeholder={t("playlistPicker.find")}
                   value={searchQuery}
                   onChange={(e) => setSearchQuery(e.target.value)}
                   className="w-full bg-th-inset text-th-text-primary text-[13px] pl-9 pr-8 py-2 rounded-md focus:outline-none placeholder-th-text-disabled"
@@ -657,14 +766,16 @@ export default function AddToPlaylistMenu({
                 setSearchQuery("");
               }}
             >
-              &larr; Back
+              &larr; {t("common:back")}
             </button>
 
             {/* Filtered list */}
             <div className="flex-1 overflow-y-auto custom-scrollbar pb-2">
               {filteredPlaylists.length === 0 ? (
                 <div className="px-5 py-8 text-center text-[13px] text-th-text-disabled">
-                  {searchQuery ? "No playlists found" : "No playlists yet"}
+                  {searchQuery
+                    ? t("playlistPicker.noMatches")
+                    : t("common:noPlaylists")}
                 </div>
               ) : (
                 filteredPlaylists.map((p) => (
@@ -685,7 +796,7 @@ export default function AddToPlaylistMenu({
                 <Plus size={18} className="text-th-text-primary" />
               </div>
               <span className="text-[15px] text-th-text-primary font-medium">
-                Create new playlist
+                {t("playlistPicker.createNew")}
               </span>
             </button>
 
@@ -695,7 +806,7 @@ export default function AddToPlaylistMenu({
               onClick={() => setShowAll(true)}
             >
               <span className="text-[14px] text-th-text-muted hover:text-th-text-primary transition-colors">
-                Show all playlists
+                {t("playlistPicker.showAll")}
               </span>
             </button>
 
@@ -704,7 +815,7 @@ export default function AddToPlaylistMenu({
               <div className="flex flex-col mt-1 min-h-0">
                 <div className="px-5 pt-2 pb-1">
                   <span className="text-[11px] font-bold text-th-text-muted uppercase tracking-[0.12em]">
-                    Recent
+                    {t("playlistPicker.recent")}
                   </span>
                 </div>
                 <div className="overflow-y-auto custom-scrollbar max-h-[240px] pb-2">
@@ -717,7 +828,7 @@ export default function AddToPlaylistMenu({
               <div className="flex flex-col mt-1 min-h-0">
                 <div className="px-5 pt-2 pb-1">
                   <span className="text-[11px] font-bold text-th-text-muted uppercase tracking-[0.12em]">
-                    Recent
+                    {t("playlistPicker.recent")}
                   </span>
                 </div>
                 <div className="overflow-y-auto custom-scrollbar max-h-[240px] pb-2">

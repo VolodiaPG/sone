@@ -1,3 +1,4 @@
+import type { ParseKeys } from "i18next";
 import {
   useState,
   useEffect,
@@ -6,6 +7,7 @@ import {
   useMemo,
   startTransition,
 } from "react";
+import { useTranslation } from "react-i18next";
 import { useAuth } from "../hooks/useAuth";
 import { useNavigation } from "../hooks/useNavigation";
 import { useMediaPlay } from "../hooks/useMediaPlay";
@@ -53,22 +55,37 @@ interface LibraryViewAllProps {
 
 const CONFIG = {
   playlists: {
-    title: "Playlists",
-    searchPlaceholder: "Filter by title or creator",
+    title: "common:media.playlists",
+    searchPlaceholder: "collection.filterPlaylists",
+    count: "common:count.playlists",
+    empty: "common:noPlaylists",
+    noMatches: "collection.noPlaylistMatches",
   },
   albums: {
-    title: "Your favorite albums",
-    searchPlaceholder: "Filter by title or artist",
+    title: "collection.albums",
+    searchPlaceholder: "collection.filterAlbums",
+    count: "common:count.albums",
+    empty: "collection.noAlbums",
+    noMatches: "collection.noAlbumMatches",
   },
   artists: {
-    title: "Artists you follow",
-    searchPlaceholder: "Filter by name",
+    title: "collection.artists",
+    searchPlaceholder: "collection.filterArtists",
+    count: "collection.artistCount",
+    empty: "collection.noArtists",
+    noMatches: "collection.noArtistMatches",
   },
   mixes: {
-    title: "Mixes & Radios you liked",
-    searchPlaceholder: "Filter by title",
+    title: "collection.mixes",
+    searchPlaceholder: "collection.filterMixes",
+    count: "collection.mixCount",
+    empty: "collection.noMixes",
+    noMatches: "collection.noMixMatches",
   },
-} as const;
+} as const satisfies Record<
+  LibraryType,
+  Record<string, ParseKeys<["library", "common"]>>
+>;
 
 const PAGE_SIZE = 50;
 
@@ -77,6 +94,7 @@ export default function LibraryViewAll({
   folderId,
   folderName,
 }: LibraryViewAllProps) {
+  const { t } = useTranslation(["library", "common"]);
   const { authTokens } = useAuth();
   const {
     navigateToPlaylist,
@@ -134,8 +152,10 @@ export default function LibraryViewAll({
 
   const offsetRef = useRef(0);
   const hasMoreRef = useRef(true);
+  const [hasMoreItems, setHasMoreItems] = useState(false);
   const bgFetchingRef = useRef(false);
-  const cancelledRef = useRef(false);
+  // Bumped on every reload and on unmount; a run whose number is gone stops.
+  const generationRef = useRef(0);
 
   const sentinelRef = useRef<HTMLDivElement>(null);
   const playlistCursorRef = useRef<string | null>(null);
@@ -150,65 +170,79 @@ export default function LibraryViewAll({
     async (
       offset: number,
       limit: number,
-    ): Promise<{ items: any[]; totalNumberOfItems: number }> => {
-      if (libraryType === "playlists" && offset === 0)
-        playlistCursorRef.current = null;
+      gen: number,
+    ): Promise<{
+      items: any[];
+      totalNumberOfItems: number;
+      nextOffset: number;
+    } | null> => {
       const page = await fetchLibraryPage(libraryType, {
         userId,
         folderId,
         sort: { order: currentSort?.order, direction: currentSort?.direction },
         offset,
         limit,
-        cursor: playlistCursorRef.current,
+        cursor: offset === 0 ? null : playlistCursorRef.current,
       });
+      if (generationRef.current !== gen) return null;
       if (libraryType === "playlists") {
         playlistCursorRef.current = page.cursor;
         playlistApiTotalRef.current = page.apiTotal;
       }
-      return { items: page.items, totalNumberOfItems: page.totalNumberOfItems };
+      return {
+        items: page.items,
+        totalNumberOfItems: page.totalNumberOfItems,
+        nextOffset: page.nextOffset,
+      };
     },
     [libraryType, userId, currentSort?.order, currentSort?.direction, folderId],
   );
 
   // Load first page
   useEffect(() => {
-    cancelledRef.current = false;
+    const gen = ++generationRef.current;
     bgFetchingRef.current = false;
     playlistCursorRef.current = null;
     setItems([]);
     setTotalCount(0);
+    setHasMoreItems(false);
     setLoading(true);
     offsetRef.current = 0;
     hasMoreRef.current = true;
 
     (async () => {
       try {
-        const page = await fetchPage(0, PAGE_SIZE);
-        if (cancelledRef.current) return;
+        const page = await fetchPage(0, PAGE_SIZE, gen);
+        if (!page) return;
         setItems(page.items);
         setTotalCount(page.totalNumberOfItems);
-        offsetRef.current = page.items.length;
-        hasMoreRef.current = page.items.length < page.totalNumberOfItems;
+        offsetRef.current = page.nextOffset;
+        hasMoreRef.current = page.nextOffset < page.totalNumberOfItems;
+        setHasMoreItems(hasMoreRef.current);
       } catch (err) {
         console.error("Failed to load library items:", err);
       } finally {
-        if (!cancelledRef.current) setLoading(false);
+        if (generationRef.current === gen) setLoading(false);
       }
     })();
 
     return () => {
-      cancelledRef.current = true;
+      generationRef.current++;
     };
   }, [fetchPage]);
 
   // Background fetch remaining
   const fetchRemaining = useCallback(async () => {
     if (bgFetchingRef.current || !hasMoreRef.current) return;
+    const gen = generationRef.current;
     bgFetchingRef.current = true;
     try {
-      while (hasMoreRef.current && !cancelledRef.current) {
-        const page = await fetchPage(offsetRef.current, PAGE_SIZE);
-        if (cancelledRef.current) return;
+      while (hasMoreRef.current && generationRef.current === gen) {
+        const page = await fetchPage(offsetRef.current, PAGE_SIZE, gen);
+        if (!page) return;
+        offsetRef.current = page.nextOffset;
+        hasMoreRef.current = page.nextOffset < page.totalNumberOfItems;
+        const more = hasMoreRef.current;
         startTransition(() => {
           setItems((prev) => {
             if (libraryType === "playlists") {
@@ -230,24 +264,24 @@ export default function LibraryViewAll({
             }
           });
           setTotalCount(page.totalNumberOfItems);
+          setHasMoreItems(more);
         });
-        offsetRef.current += page.items.length;
-        hasMoreRef.current = offsetRef.current < page.totalNumberOfItems;
       }
     } catch (err) {
       console.error("Failed to background-fetch library items:", err);
     } finally {
-      bgFetchingRef.current = false;
+      if (generationRef.current === gen) bgFetchingRef.current = false;
     }
   }, [fetchPage, libraryType]);
 
   // Load more (infinite scroll trigger)
   const loadMore = useCallback(async () => {
     if (loadingMore || !hasMoreRef.current || bgFetchingRef.current) return;
+    const gen = generationRef.current;
     setLoadingMore(true);
     try {
-      const page = await fetchPage(offsetRef.current, PAGE_SIZE);
-      if (cancelledRef.current) return;
+      const page = await fetchPage(offsetRef.current, PAGE_SIZE, gen);
+      if (!page) return;
       setItems((prev) => {
         if (libraryType === "playlists") {
           const seen = new Set((prev as PlaylistOrFolder[]).map(getItemKey));
@@ -266,8 +300,9 @@ export default function LibraryViewAll({
         }
       });
       setTotalCount(page.totalNumberOfItems);
-      offsetRef.current += page.items.length;
-      hasMoreRef.current = offsetRef.current < page.totalNumberOfItems;
+      offsetRef.current = page.nextOffset;
+      hasMoreRef.current = page.nextOffset < page.totalNumberOfItems;
+      setHasMoreItems(hasMoreRef.current);
     } catch (err) {
       console.error("Failed to load more:", err);
     } finally {
@@ -525,7 +560,7 @@ export default function LibraryViewAll({
 
   // ==================== Render ====================
 
-  const hasMore = !isFiltering && items.length < totalCount;
+  const hasMore = !isFiltering && hasMoreItems;
 
   // Lets an in-flight scroll restore pull the pages it needs directly, rather
   // than the viewport tripping the pagination sentinel page by page.
@@ -562,10 +597,10 @@ export default function LibraryViewAll({
         {/* Header */}
         <div className="px-8 pt-10 pb-6">
           <div className="flex items-center gap-3">
-            <h1 className="text-[32px] font-extrabold text-th-text-primary leading-tight tracking-tight">
+            <h1 className="min-w-0 text-[32px] font-extrabold text-th-text-primary leading-tight tracking-tight wrap-break-word">
               {(folderId ? renamedFolders.get(folderId) : undefined) ??
                 folderName ??
-                config.title}
+                t(config.title)}
             </h1>
             {folderId && folderId !== "root" && (
               <button
@@ -584,22 +619,7 @@ export default function LibraryViewAll({
           </div>
           <div className="flex items-center gap-3 mt-1">
             <p className="text-[14px] text-th-text-muted">
-              {itemCount}{" "}
-              {libraryType === "artists"
-                ? itemCount === 1
-                  ? "artist"
-                  : "artists"
-                : libraryType === "albums"
-                  ? itemCount === 1
-                    ? "album"
-                    : "albums"
-                  : libraryType === "mixes"
-                    ? itemCount === 1
-                      ? "mix"
-                      : "mixes"
-                    : itemCount === 1
-                      ? "playlist"
-                      : "playlists"}
+              {t(config.count, { count: itemCount })}
             </p>
             <SortDropdown
               libraryType={libraryType}
@@ -612,7 +632,7 @@ export default function LibraryViewAll({
         {/* Search */}
         <div className="px-8 pb-6">
           <DebouncedFilterInput
-            placeholder={config.searchPlaceholder}
+            placeholder={t(config.searchPlaceholder)}
             onChange={setSearchQuery}
             onFocus={handleSearchFocus}
           />
@@ -622,11 +642,7 @@ export default function LibraryViewAll({
         <div className="px-8 pb-8">
           {filteredItems.length === 0 ? (
             <MediaGridEmpty
-              message={
-                isFiltering
-                  ? `No ${libraryType} match your search`
-                  : `No ${libraryType} yet`
-              }
+              message={t(isFiltering ? config.noMatches : config.empty)}
             />
           ) : (
             <MediaGrid>

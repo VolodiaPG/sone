@@ -9,7 +9,9 @@ export default defineConfig({
   test: {
     environment: "jsdom",
     setupFiles: ["./vitest.setup.ts"],
-    include: ["src/**/*.{test,spec}.{ts,tsx}"],
+    include: ["src/**/*.{test,spec}.{ts,tsx}", "scripts/**/*.test.mjs"],
+    // Vitest empties stylesheets; keep the ones tests read as text.
+    css: { include: [/\.css\?raw$/] },
     exclude: ["**/node_modules/**", "**/dist/**", ".claude/**"],
   },
 });

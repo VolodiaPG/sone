@@ -23,7 +23,11 @@ RUN dnf install -y \
     && dnf clean all
 
 # ── Layer 2: Rust stable via rustup ──────────────────────────────────────────
-RUN curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal
+RUN curl --proto '=https' --tlsv1.2 -sSf --retry 5 --retry-all-errors --retry-delay 3 \
+        https://sh.rustup.rs -o /tmp/rustup.sh \
+    && sh /tmp/rustup.sh -y --profile minimal \
+    && rm /tmp/rustup.sh \
+    && /root/.cargo/bin/cargo --version
 ENV PATH="/root/.cargo/bin:${PATH}"
 
 # ── Layer 3: Node.js 22 LTS via NodeSource ───────────────────────────────────
@@ -43,6 +47,6 @@ RUN echo "%vendor lullabyX" >> /root/.rpmmacros
 RUN --mount=type=cache,id=sone-rpm-registry,target=/root/.cargo/registry \
     --mount=type=cache,id=sone-rpm-git,target=/root/.cargo/git \
     --mount=type=cache,id=sone-rpm-target,target=/app/src-tauri/target \
-    pnpm tauri build --bundles rpm \
+    pnpm exec tauri build --bundles rpm \
     && mkdir -p /output \
     && cp src-tauri/target/release/bundle/rpm/SONE-*.rpm /output/

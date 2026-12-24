@@ -54,6 +54,20 @@ pub async fn update_tray_tooltip(app: tauri::AppHandle, text: String) -> Result<
     Ok("tray not available".into())
 }
 
+/// Not async, so labels are stored in the order they were sent.
+#[cfg(target_os = "linux")]
+#[tauri::command]
+pub fn set_tray_labels(app: tauri::AppHandle, labels: crate::tray::TrayLabels) {
+    use tauri::Manager;
+    app.state::<crate::tray::TrayLabelsState>().set(labels);
+    tauri::async_runtime::spawn(async move { crate::tray::refresh(&app).await });
+}
+
+/// Only Linux has a tray icon.
+#[cfg(not(target_os = "linux"))]
+#[tauri::command]
+pub fn set_tray_labels() {}
+
 #[tauri::command]
 pub async fn get_image_bytes(
     state: State<'_, AppState>,
@@ -136,6 +150,32 @@ pub fn get_launch_tv_mode() -> bool {
         || std::env::var("SONE_TV_MODE").is_ok_and(|v| v == "1")
 }
 
+/// The WebKitGTK the webview runs on, `[major, minor, micro]`; the page can't
+/// see it (the user agent is frozen).
+#[cfg(target_os = "linux")]
+#[tauri::command]
+pub fn get_webkit_version() -> [u32; 3] {
+    // SAFETY: plain getters for the loaded library's version numbers.
+    unsafe {
+        use webkit2gtk::ffi::{
+            webkit_get_major_version, webkit_get_micro_version, webkit_get_minor_version,
+        };
+        [
+            webkit_get_major_version(),
+            webkit_get_minor_version(),
+            webkit_get_micro_version(),
+        ]
+    }
+}
+
+/// The other webviews are not WebKitGTK. The page then assumes the standard
+/// gamepad layout.
+#[cfg(not(target_os = "linux"))]
+#[tauri::command]
+pub fn get_webkit_version() -> Option<[u32; 3]> {
+    None
+}
+
 #[tauri::command]
 pub fn get_decorations(state: State<'_, AppState>) -> bool {
     state.decorations.load(Ordering::Relaxed)
@@ -149,9 +189,7 @@ pub fn set_decorations(
 ) -> Result<(), SoneError> {
     state.decorations.store(enabled, Ordering::Relaxed);
     window.set_decorations(enabled).map_err(SoneError::from)?;
-    let mut settings = state.load_settings().unwrap_or_default();
-    settings.decorations = enabled;
-    state.save_settings(&settings)?;
+    state.update_settings(|s| s.decorations = enabled)?;
     Ok(())
 }
 
@@ -163,9 +201,7 @@ pub fn get_minimize_to_tray(state: State<'_, AppState>) -> bool {
 #[tauri::command]
 pub fn set_minimize_to_tray(state: State<'_, AppState>, enabled: bool) -> Result<(), SoneError> {
     state.minimize_to_tray.store(enabled, Ordering::Relaxed);
-    let mut settings = state.load_settings().unwrap_or_default();
-    settings.minimize_to_tray = enabled;
-    state.save_settings(&settings)?;
+    state.update_settings(|s| s.minimize_to_tray = enabled)?;
     Ok(())
 }
 
@@ -196,9 +232,7 @@ pub fn set_volume_normalization(
         .set_normalization_gain(norm_gain)
         .map_err(SoneError::Audio)?;
     state.signal_path.set_normalization_enabled(enabled);
-    let mut settings = state.load_settings().unwrap_or_default();
-    settings.volume_normalization = enabled;
-    state.save_settings(&settings)?;
+    state.update_settings(|s| s.volume_normalization = enabled)?;
     Ok(())
 }
 
@@ -230,12 +264,12 @@ pub fn set_exclusive_mode(state: State<'_, AppState>, enabled: bool) -> Result<(
         .set_exclusive_mode(enabled, device)
         .map_err(SoneError::Audio)?;
 
-    let mut settings = state.load_settings().unwrap_or_default();
-    settings.exclusive_mode = enabled;
-    if !enabled {
-        settings.bit_perfect = false;
-    }
-    state.save_settings(&settings)?;
+    state.update_settings(|s| {
+        s.exclusive_mode = enabled;
+        if !enabled {
+            s.bit_perfect = false;
+        }
+    })?;
     Ok(())
 }
 
@@ -267,12 +301,12 @@ pub fn set_bit_perfect(state: State<'_, AppState>, enabled: bool) -> Result<(), 
         .set_bit_perfect(enabled)
         .map_err(SoneError::Audio)?;
 
-    let mut settings = state.load_settings().unwrap_or_default();
-    settings.bit_perfect = enabled;
-    if enabled {
-        settings.exclusive_mode = true;
-    }
-    state.save_settings(&settings)?;
+    state.update_settings(|s| {
+        s.bit_perfect = enabled;
+        if enabled {
+            s.exclusive_mode = true;
+        }
+    })?;
     Ok(())
 }
 
@@ -298,9 +332,7 @@ pub fn set_gapless(state: State<'_, AppState>, enabled: bool) -> Result<(), Sone
         .audio_player
         .set_gapless(enabled)
         .map_err(SoneError::Audio)?;
-    let mut settings = state.load_settings().unwrap_or_default();
-    settings.gapless = enabled;
-    state.save_settings(&settings)?;
+    state.update_settings(|s| s.gapless = enabled)?;
     Ok(())
 }
 
@@ -315,9 +347,7 @@ pub fn set_max_quality(state: State<'_, AppState>, quality: String) -> Result<()
         return Err(SoneError::Parse(format!("invalid max_quality: {quality}")));
     }
     *state.max_quality.lock().unwrap() = quality.clone();
-    let mut settings = state.load_settings().unwrap_or_default();
-    settings.max_quality = quality;
-    state.save_settings(&settings)?;
+    state.update_settings(|s| s.max_quality = quality)?;
     Ok(())
 }
 
@@ -335,9 +365,7 @@ pub fn set_exclusive_device(state: State<'_, AppState>, device: String) -> Resul
         .audio_player
         .set_exclusive_mode(enabled, Some(device.clone()))
         .map_err(SoneError::Audio)?;
-    let mut settings = state.load_settings().unwrap_or_default();
-    settings.exclusive_device = Some(device);
-    state.save_settings(&settings)?;
+    state.update_settings(|s| s.exclusive_device = Some(device))?;
     Ok(())
 }
 
@@ -378,9 +406,7 @@ pub fn set_discord_rpc(state: State<'_, AppState>, enabled: bool) -> Result<(), 
             .discord
             .send(crate::discord::DiscordCommand::Disconnect);
     }
-    let mut settings = state.load_settings().unwrap_or_default();
-    settings.discord_rpc = enabled;
-    state.save_settings(&settings)?;
+    state.update_settings(|s| s.discord_rpc = enabled)?;
     Ok(())
 }
 
@@ -397,20 +423,39 @@ pub async fn set_report_plays(state: State<'_, AppState>, enabled: bool) -> Resu
     // Persist first: if the write fails the caller sees an error and the
     // in-memory state still matches disk. Reversing this order can silently
     // discard a user's opt-out.
-    let mut settings = state.load_settings().unwrap_or_default();
-    settings.report_plays = enabled;
-    state.save_settings(&settings)?;
+    state.update_settings(|s| s.report_plays = enabled)?;
 
     state.tidal_reporter.set_enabled(enabled);
     if enabled {
-        // Flush any offline backlog now that reporting is on.
-        state.tidal_reporter.drain_queue().await;
+        // Flush the backlog now that reporting is back on, unless we're in a
+        // private session
+        if !state.private_session.load(Ordering::Relaxed) {
+            state.tidal_reporter.drain_queue().await;
+        }
     } else {
         // Drop the in-flight session: every lifecycle hook is gated on
         // `enabled`, so an orphaned session would keep accruing wall-clock time
         // and get reported on the next enable.
         state.tidal_reporter.clear_session().await;
     }
+    Ok(())
+}
+
+#[tauri::command]
+pub fn get_private_session(state: State<'_, AppState>) -> bool {
+    state.private_session.load(Ordering::Relaxed)
+}
+
+#[tauri::command]
+pub async fn set_private_session(
+    state: State<'_, AppState>,
+    enabled: bool,
+) -> Result<(), SoneError> {
+    state.private_session.store(enabled, Ordering::Relaxed);
+    // Forget whatever is tracked on either edge, so no play that overlapped
+    // the private stretch is reported later
+    state.tidal_reporter.drop_current().await;
+    state.scrobble_manager.cancel_current().await;
     Ok(())
 }
 
@@ -428,9 +473,7 @@ pub fn set_discord_status_text(state: State<'_, AppState>, text: String) -> Resu
         .discord
         .send(crate::discord::DiscordCommand::SetStatusText { text: text.clone() });
 
-    let mut settings = state.load_settings().unwrap_or_default();
-    settings.discord_status_text = text;
-    state.save_settings(&settings)?;
+    state.update_settings(|s| s.discord_status_text = text)?;
     Ok(())
 }
 
@@ -621,9 +664,7 @@ pub async fn set_proxy_settings(
     let outcome = persist_then_reconfigure(
         &settings,
         |s| {
-            let mut app_settings = state.load_settings().unwrap_or_default();
-            app_settings.proxy = s.clone();
-            state.save_settings(&app_settings)?;
+            state.update_settings(|app_settings| app_settings.proxy = s.clone())?;
 
             // Mirror the two non-secret fields next to the encrypted file so
             // the next launch can decide whether to scrub the proxy
@@ -702,6 +743,13 @@ pub async fn set_idle_inhibit(
     Ok(())
 }
 
+/// Counts as user activity for the desktop's idle timer.
+#[tauri::command]
+pub async fn report_user_activity(state: State<'_, AppState>) -> Result<(), SoneError> {
+    state.idle_inhibitor.lock().await.report_activity().await;
+    Ok(())
+}
+
 /// The client the "Test connection" button must use, or the reason there is
 /// none. Split out from the command so the refusals can be tested without
 /// touching the network.
@@ -715,21 +763,25 @@ pub async fn set_idle_inhibit(
 fn proxy_test_client(
     settings: &crate::ProxySettings,
     caps: &crate::proxy::HostCaps,
-) -> Result<reqwest::Client, String> {
-    let plan = crate::proxy::plan(settings, caps).map_err(|e| e.to_string())?;
+) -> Result<reqwest::Client, SoneError> {
+    let plan = crate::proxy::plan(settings, caps).map_err(|e| SoneError::ProxyBlocked {
+        reason: e.to_string(),
+    })?;
     if plan == crate::proxy::ProxyPlan::Direct {
-        return Err("No proxy configured — enable one before testing".to_string());
+        return Err(SoneError::user("proxy.testNotConfigured"));
     }
-    crate::proxy_http::build_client(&plan, caps).map_err(|e| e.cause)
+    crate::proxy_http::build_client(&plan, caps)
+        .map_err(|e| SoneError::ProxyBlocked { reason: e.cause })
 }
 
 /// Probe the settings the user is editing — NOT the live cell, which still
-/// holds the saved proxy.
+/// holds the saved proxy. `Some` is the status TIDAL answered with when it
+/// wasn't an expected one.
 #[tauri::command]
 pub async fn test_proxy_connection(
     settings: crate::ProxySettings,
     state: State<'_, AppState>,
-) -> Result<String, String> {
+) -> Result<Option<String>, SoneError> {
     let caps = state.host_caps();
     test_proxy_connection_inner(settings, caps).await
 }
@@ -737,12 +789,12 @@ pub async fn test_proxy_connection(
 async fn test_proxy_connection_inner(
     settings: crate::ProxySettings,
     caps: crate::proxy::HostCaps,
-) -> Result<String, String> {
+) -> Result<Option<String>, SoneError> {
     // `build_client` resolves the proxy host for SOCKS5; keep that off the
     // runtime worker.
     let client = tokio::task::spawn_blocking(move || proxy_test_client(&settings, &caps))
         .await
-        .map_err(|e| format!("proxy test task failed: {e}"))??;
+        .map_err(|e| SoneError::Io(format!("proxy test task failed: {e}")))??;
 
     match client
         .get(PROXY_PROBE_URL)
@@ -753,12 +805,12 @@ async fn test_proxy_connection_inner(
         Ok(resp) => {
             let status = resp.status();
             if status.is_success() || status.as_u16() == 404 || status.as_u16() == 401 {
-                Ok("Connection successful".to_string())
+                Ok(None)
             } else {
-                Ok(format!("Tidal responded with status {status}"))
+                Ok(Some(status.to_string()))
             }
         }
-        Err(e) => Err(format!("Connection failed: {e}")),
+        Err(e) => Err(SoneError::user_with("proxy.testFailed", e.without_url())),
     }
 }
 
@@ -1025,7 +1077,8 @@ mod tests {
         let err =
             test_proxy_connection_inner(blocked, crate::proxy::HostCaps::assume_all_present())
                 .await
-                .expect_err("an unresolvable proxy must not report success");
+                .expect_err("an unresolvable proxy must not report success")
+                .to_string();
         assert!(
             err.contains("no-such-host.invalid"),
             "the block must name its cause, got: {err}"
@@ -1045,9 +1098,8 @@ mod tests {
         // banner said "Connection successful".
         //
         // Asserting the specific refusal, not merely the absence of the word
-        // "successful": this function can also return `Ok("… responded with
-        // status …")`, which contains neither, so a weaker assertion would pass
-        // on a request that actually went out.
+        // "successful": a request that actually went out can fail too, so a
+        // weaker assertion would pass on one.
         for (bad, expected) in [
             (
                 enabled(ProxyType::Http, "127.0.0.1", 0),
@@ -1082,6 +1134,9 @@ mod tests {
             )
             .await
             .expect_err("unplannable settings must never reach the network");
+            let SoneError::ProxyBlocked { reason: err } = err else {
+                panic!("{bad:?} must be refused as blocked, got: {err:?}");
+            };
             assert_eq!(err, expected, "{bad:?} must be refused with its own reason");
             // No refusal echoes the host field back. It reaches a toast and the
             // log, and the field is where a pasted `scheme://user:pass@host`
@@ -1098,6 +1153,23 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn an_unreachable_proxy_is_reported_without_the_probe_url() {
+        let port = {
+            let unused = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            unused.local_addr().unwrap().port()
+        };
+        let err = test_proxy_connection_inner(
+            enabled(ProxyType::Http, "127.0.0.1", port),
+            crate::proxy::HostCaps::assume_all_present(),
+        )
+        .await
+        .expect_err("nothing listens there")
+        .to_string();
+        assert!(err.starts_with("Connection failed: error sending request"), "{err}");
+        assert!(!err.contains("http"), "{err}");
+    }
+
+    #[tokio::test]
     async fn a_disabled_proxy_is_refused_rather_than_tested_as_a_direct_connection() {
         // `plan()` maps a disabled proxy to `Direct`, whose client works fine.
         // Sending through it would always succeed and paint the banner green
@@ -1110,7 +1182,8 @@ mod tests {
         ));
         let err = test_proxy_connection_inner(off, crate::proxy::HostCaps::assume_all_present())
             .await
-            .expect_err("a direct connection must never be reported as a working proxy");
+            .expect_err("a direct connection must never be reported as a working proxy")
+            .to_string();
         assert!(err.contains("No proxy configured"), "got: {err}");
     }
 
@@ -1250,5 +1323,13 @@ mod tv_mode_tests {
         assert!(args_request_tv_mode(["--minimized", "--tv"]));
         assert!(!args_request_tv_mode(["--tvx", "tv"]));
         assert!(!args_request_tv_mode(Vec::<String>::new()));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn reads_the_loaded_webkitgtk_version() {
+        let [major, minor, _] = super::get_webkit_version();
+        assert_eq!(major, 2);
+        assert!(minor >= 40, "WebKitGTK 2.{minor}");
     }
 }

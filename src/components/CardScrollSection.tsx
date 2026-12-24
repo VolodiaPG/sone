@@ -1,5 +1,6 @@
 import { ChevronLeft, ChevronRight } from "lucide-react";
 import { useRef, useState, useCallback } from "react";
+import { useTranslation } from "react-i18next";
 import MediaCard from "./MediaCard";
 import {
   getItemId,
@@ -7,6 +8,7 @@ import {
   getArtistAlbumSubtitle,
 } from "../utils/itemHelpers";
 import { useMediaPlay } from "../hooks/useMediaPlay";
+import { cardScrollRef } from "../lib/containerColumns";
 
 interface SectionData {
   title: string;
@@ -56,6 +58,7 @@ export default function CardScrollSection({
   addFavoriteMix,
   removeFavoriteMix,
 }: CardScrollSectionProps) {
+  const { t } = useTranslation();
   const playMedia = useMediaPlay();
   const scrollRef = useRef<HTMLDivElement>(null);
   const [canScrollLeft, setCanScrollLeft] = useState(false);
@@ -117,13 +120,13 @@ export default function CardScrollSection({
               onClick={onViewAll}
               className="px-3 py-1.5 text-[13px] font-bold text-th-text-muted hover:text-th-text-primary transition-colors"
             >
-              View all
+              {t("viewAll")}
             </button>
           )}
         </div>
       </div>
 
-      <div className="card-scroll">
+      <div className="card-scroll" ref={cardScrollRef}>
         <div
           ref={scrollRef}
           onScroll={handleScroll}

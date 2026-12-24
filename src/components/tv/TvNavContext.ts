@@ -36,6 +36,8 @@ export interface TvNav {
   /** Action menus for a track and for an album / playlist / mix / artist.
    *  `extra` adds actions that depend on where the track is listed. */
   trackMenu: (track: Track, extra?: TvMenuItem[]) => TvMenuSpec;
+  /** The action menu for several selected songs, in list order. */
+  tracksMenu: (tracks: Track[], extra?: TvMenuItem[]) => TvMenuSpec;
   /** `onItsPage`: opened from the item's own page (no "Open ..." entry).
    *  `context.folderId`: the playlist folder the card is listed in.
    *  `context.creatorId`: the playlist's creator, as its page loaded it. */
@@ -50,10 +52,11 @@ export interface TvNav {
    *  `tab` (Playback if omitted). */
   openMoreSettings: (tab?: TabId) => void;
   /** Carry out a card's action. `queue` is the row it sits in, so playing a
-   *  track keeps the rest of that row queued behind it. */
+   *  track keeps the rest of that row queued behind it; without an `id`
+   *  the queue is named after that track. */
   run: (
     action: TvAction,
-    queue?: { tracks: Track[]; name: string; id: string; type?: string },
+    queue?: { tracks: Track[]; name: string; id?: string; type?: string },
   ) => void;
 }
 

@@ -38,7 +38,7 @@ echo "GStreamer $(pkg-config --modversion gstreamer-1.0) from $(brew --prefix gs
 echo ""
 
 pnpm install --frozen-lockfile
-pnpm tauri build --bundles app,dmg
+pnpm exec tauri build --bundles app,dmg
 
 rm -rf "$OUTDIR"
 mkdir -p "$OUTDIR"

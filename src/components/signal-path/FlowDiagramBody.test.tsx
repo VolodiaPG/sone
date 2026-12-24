@@ -2,7 +2,11 @@ import { describe, it, expect } from "vitest";
 import { render } from "@testing-library/react";
 
 import FlowDiagramBody from "./FlowDiagramBody";
-import { deriveAlterations, isExclusiveBackend, backendLabel } from "./types";
+import {
+  deriveAlterations,
+  isExclusiveBackend,
+  exclusiveRouteLabel,
+} from "./types";
 import type {
   SignalPath,
   OsMixerInfo,
@@ -344,8 +348,9 @@ describe("FlowDiagramBody mixer stage (issue #244)", () => {
         .isPristine,
     ).toBe(false);
     expect(nodeText(sp, "DAC")).toBe("DACS24LE44.1 kHz2ch");
-    expect(backendLabel("CoreAudio")).toBe("Core Audio (hog mode)");
-    expect(backendLabel("DirectAlsa")).toBe("DirectAlsa");
+    expect(exclusiveRouteLabel("CoreAudio")).toBe("Core Audio direct");
+    expect(exclusiveRouteLabel("DirectAlsa")).toBe("ALSA direct");
+    expect(exclusiveRouteLabel("Normal")).toBeNull();
   });
 
   it("omits the virtual routing row for a direct device route", () => {

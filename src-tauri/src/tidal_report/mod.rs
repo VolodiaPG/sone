@@ -38,6 +38,12 @@ pub struct StreamMeta {
     pub at_ms: i64,
 }
 
+impl StreamMeta {
+    fn is_preview(&self) -> bool {
+        self.presentation != "FULL"
+    }
+}
+
 impl Default for StreamMeta {
     fn default() -> Self {
         Self {
@@ -233,6 +239,14 @@ impl TidalReporter {
             .await
             .remove(&tid)
             .unwrap_or_default();
+        if meta.is_preview() {
+            log::debug!(
+                "tidal-report: NOT tracking track={tid}: served as {}",
+                meta.presentation
+            );
+            *self.current.lock().await = None;
+            return;
+        }
         let src = event::resolve_source(
             source.as_ref().map(|(t, id)| (t.as_str(), id.as_str())),
             tid,
@@ -346,6 +360,12 @@ impl TidalReporter {
     pub async fn clear_session(&self) {
         *self.current.lock().await = None;
         self.pending_meta.lock().await.clear();
+    }
+
+    /// Private session: drop the in-flight session but keep staged stream
+    /// metadata, which tracks prefetched now still need once it ends.
+    pub async fn drop_current(&self) {
+        *self.current.lock().await = None;
     }
 
     /// Logout: drop everything pending.
@@ -587,6 +607,16 @@ mod tests {
         // Natural end reports the full duration.
         let ev = session(200, 100.0).to_event(true);
         assert_eq!(ev.end_asset_pos, 200.0);
+    }
+
+    #[test]
+    fn only_full_streams_are_reportable() {
+        assert!(!StreamMeta::default().is_preview());
+        let preview = StreamMeta {
+            presentation: "PREVIEW".into(),
+            ..StreamMeta::default()
+        };
+        assert!(preview.is_preview());
     }
 
     #[test]

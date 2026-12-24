@@ -4,8 +4,9 @@
  * the full flow diagram.
  */
 
-import { useEffect, useRef, useState } from "react";
+import { Fragment, useEffect, useRef, useState } from "react";
 import { useAtomValue } from "jotai";
+import { useTranslation } from "react-i18next";
 import { ArrowRight, X } from "lucide-react";
 import {
   signalPathAtom,
@@ -15,35 +16,36 @@ import {
 import FlowDiagramBody from "./signal-path/FlowDiagramBody";
 import {
   dacDisplayName,
-  deriveAlterations,
-  backendLabel,
+  outputModeFacts,
   signalSourceSummary,
 } from "./signal-path/types";
 import { signalSummary } from "./signal-path/flow";
+import { getAudioQualityBadge } from "../utils/itemHelpers";
 
 /** Green when every source bit reaches the DAC, red when bits are lost,
  *  amber when the audio is changed without losing bits. */
 const VERDICT = {
   pristine: {
-    word: "PRISTINE",
+    wordKey: "signalPath.verdict.pristine",
     ringColor: "border-green-400",
     wordColor: "text-green-400",
     dotColor: "bg-green-400",
   },
   lossy: {
-    word: "LOSSY",
+    wordKey: "signalPath.verdict.lossy",
     ringColor: "border-red-400",
     wordColor: "text-red-400",
     dotColor: "bg-red-400",
   },
   modified: {
-    word: "MODIFIED",
+    wordKey: "signalPath.verdict.modified",
     ringColor: "border-amber-400",
     wordColor: "text-amber-300",
     dotColor: "bg-amber-400",
   },
 } as const;
 import { useSignalPathRefresh } from "../hooks/useSignalPathRefresh";
+import { isSubscriptionPreview, previewNote } from "../lib/previewNotice";
 import { useEscapeDismiss } from "../hooks/useEscapeDismiss";
 import { DISMISS_PRIORITY } from "../lib/dismissStack";
 
@@ -56,6 +58,7 @@ export default function SignalPathPanel({
   open,
   onClose,
 }: SignalPathPanelProps) {
+  const { t } = useTranslation(["player", "common"]);
   const panelRef = useRef<HTMLDivElement>(null);
   const [expanded, setExpanded] = useState(false);
   const sp = useAtomValue(signalPathAtom);
@@ -85,12 +88,14 @@ export default function SignalPathPanel({
 
   if (!open) return null;
 
-  const { isExclusiveOutput } = deriveAlterations(sp);
+  const modeFacts = outputModeFacts(sp);
 
   const sourceSummary = signalSourceSummary(streamInfo);
+  const qualityLabel = getAudioQualityBadge(streamInfo?.audioQuality)?.label;
   const { verdict, headline } = signalSummary(sp, streamInfo, currentTrack);
 
-  const verdictWord = VERDICT[verdict].word;
+  const verdictWord = t(VERDICT[verdict].wordKey);
+  const preview = isSubscriptionPreview(streamInfo);
   const { ringColor, wordColor, dotColor } = VERDICT[verdict];
 
   return (
@@ -109,7 +114,7 @@ export default function SignalPathPanel({
           <button
             onClick={onClose}
             className="w-8 h-8 rounded-full flex items-center justify-center hover:bg-th-inset transition-colors text-th-text-muted hover:text-th-text-primary"
-            aria-label="Close"
+            aria-label={t("common:close")}
           >
             <X size={18} />
           </button>
@@ -154,7 +159,7 @@ export default function SignalPathPanel({
                       style={{ opacity: 0.18 }}
                     />
                     <span
-                      className={`text-[19px] font-bold tracking-[0.18em] ${wordColor}`}
+                      className={`text-[19px] font-bold uppercase tracking-[0.18em] ${wordColor}`}
                       style={{ fontFamily: "ui-monospace, monospace" }}
                     >
                       {verdictWord}
@@ -165,6 +170,12 @@ export default function SignalPathPanel({
                     {headline}
                   </div>
 
+                  {preview && (
+                    <div className="text-[11px] font-medium text-th-error mb-4">
+                      {previewNote()}
+                    </div>
+                  )}
+
                   {/* Source quality + DAC name — gives the compact view enough
                     factual context to be useful without expanding. */}
                   {(sourceSummary || dacDisplayName(sp)) && (
@@ -172,11 +183,11 @@ export default function SignalPathPanel({
                       {sourceSummary && (
                         <div className="text-[11px] font-mono text-th-text-muted">
                           {sourceSummary}
-                          {streamInfo?.audioQuality && (
+                          {qualityLabel && (
                             <>
                               <span className="text-th-text-faint/40"> · </span>
                               <span className="text-th-text-faint">
-                                {streamInfo.audioQuality}
+                                {qualityLabel}
                               </span>
                             </>
                           )}
@@ -190,46 +201,24 @@ export default function SignalPathPanel({
                     </div>
                   )}
 
-                  {(sp?.exclusiveMode ||
-                    sp?.bitPerfect ||
-                    sp?.backend ||
-                    (sp?.osMixer && !isExclusiveOutput)) && (
+                  {modeFacts.length > 0 && (
                     <div className="flex flex-wrap items-center justify-center gap-x-3 gap-y-1 text-[10.5px] font-mono text-th-text-faint mb-6 uppercase tracking-wider">
-                      {sp?.exclusiveMode && <span>exclusive</span>}
-                      {sp?.bitPerfect && (
-                        <>
-                          {sp?.exclusiveMode && (
+                      {modeFacts.map((fact, i) => (
+                        <Fragment key={i}>
+                          {i > 0 && (
                             <span className="text-th-text-faint/40">·</span>
                           )}
-                          <span>bit-perfect</span>
-                        </>
-                      )}
-                      {sp?.osMixer && !isExclusiveOutput && (
-                        <>
-                          {(sp?.exclusiveMode || sp?.bitPerfect) && (
-                            <span className="text-th-text-faint/40">·</span>
-                          )}
-                          <span>{sp.osMixer.server}</span>
-                        </>
-                      )}
-                      {sp?.backend && (
-                        <>
-                          {(sp?.exclusiveMode ||
-                            sp?.bitPerfect ||
-                            (sp?.osMixer && !isExclusiveOutput)) && (
-                            <span className="text-th-text-faint/40">·</span>
-                          )}
-                          <span>{backendLabel(sp.backend)}</span>
-                        </>
-                      )}
+                          <span>{fact}</span>
+                        </Fragment>
+                      ))}
                     </div>
                   )}
 
                   <button
                     onClick={() => setExpanded(true)}
-                    className="group flex items-center gap-2 px-4 py-2 rounded-full text-[11px] font-medium tracking-wider text-th-text-muted bg-th-surface/60 hover:bg-th-button-hover hover:text-th-text-primary transition-all border border-th-border-subtle hover:border-th-text-faint/30"
+                    className="group flex items-center gap-2 px-4 py-2 rounded-full text-[11px] font-medium tracking-wider uppercase text-th-text-muted bg-th-surface/60 hover:bg-th-button-hover hover:text-th-text-primary transition-all border border-th-border-subtle hover:border-th-text-faint/30"
                   >
-                    <span>SEE THE FULL PATH</span>
+                    <span>{t("signalPath.showAll")}</span>
                     <ArrowRight
                       size={12}
                       className="transition-transform group-hover:translate-x-0.5"
@@ -262,7 +251,7 @@ export default function SignalPathPanel({
                   />
                   <div className="flex-1 min-w-0">
                     <div
-                      className={`text-[14px] font-bold tracking-[0.15em] ${wordColor}`}
+                      className={`text-[14px] font-bold uppercase tracking-[0.15em] ${wordColor}`}
                       style={{ fontFamily: "ui-monospace, monospace" }}
                     >
                       {verdictWord}
@@ -270,6 +259,11 @@ export default function SignalPathPanel({
                     <div className="text-[11px] text-th-text-muted mt-0.5 truncate">
                       {headline}
                     </div>
+                    {preview && (
+                      <div className="text-[11px] font-medium text-th-error mt-0.5">
+                        {previewNote()}
+                      </div>
+                    )}
                   </div>
                 </div>
 

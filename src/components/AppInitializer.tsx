@@ -14,11 +14,13 @@ import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import { getCurrentWindow } from "@tauri-apps/api/window";
 import { getCurrent, onOpenUrl } from "@tauri-apps/plugin-deep-link";
-import { openUrl } from "@tauri-apps/plugin-opener";
 import { parseTidalUrl } from "../lib/tidalUrl";
-import { updateInfoAtom, updateToastSeenAtom } from "../atoms/updates";
+import { updateToastSeenAtom } from "../atoms/updates";
 import { shouldShowUpdateToast, type UpdateInfo } from "../lib/updateToast";
+import { recordUpdateCheck, showUpdateToast } from "../lib/appimageUpdate";
+import { isUserError, safeErrorMessage } from "../lib/errorUtils";
 import { refreshApp } from "../lib/refreshApp";
+import i18n from "../i18n";
 
 // Atoms — write-only setters (no re-render from reading)
 import {
@@ -37,8 +39,9 @@ import {
   followedArtistIdsAtom,
   favoriteMixIdsAtom,
 } from "../atoms/favorites";
-import { saveForLaterKeysAtom } from "../atoms/saveForLater";
+import { saveForLaterLoadedAtom } from "../atoms/saveForLater";
 import { saveForLaterKey } from "../lib/saveForLater";
+import { loadedSet } from "../lib/loadedSet";
 import { currentViewAtom } from "../atoms/navigation";
 import { currentVideoAtom, videoPlayingAtom } from "../atoms/video";
 import {
@@ -76,6 +79,7 @@ import { themeAtom } from "../atoms/theme";
 import { tvModeAtom, tvVolumeOnTvAtom } from "../atoms/tv";
 import { TV_VOLUME_STEP } from "./tv/tvKeys";
 import { proxySettingsAtom, type ProxySettings } from "../atoms/proxy";
+import { privateSessionAtom } from "../atoms/session";
 import {
   syncThemeToFile,
   applyExternalThemeFile,
@@ -100,8 +104,10 @@ import { useMprisFullscreen } from "../hooks/useMprisFullscreen";
 import { useFullscreenEscape } from "../hooks/useFullscreenEscape";
 import { useIdleInhibit } from "../hooks/useIdleInhibit";
 import { useToast } from "../contexts/ToastContext";
+import { nextPreviewNotice, showPreviewToast } from "../lib/previewNotice";
 import {
   checkNetworkError,
+  markNetworkErrorShown,
   savePlaybackQueue,
   loadPlaybackQueue,
   getHomePage,
@@ -134,6 +140,7 @@ import {
   getTrackArtistDiscordDisplay,
   formatStreamQuality,
 } from "../utils/itemHelpers";
+import { formatExactKhz } from "../lib/localeFormat";
 import { ensureQid, advanceCounterPast } from "../lib/qid";
 import {
   filterSnapshotTracks,
@@ -151,6 +158,9 @@ import {
   destroyPositionInterpolator,
   notifySeek,
   getInterpolatedPosition,
+  setResumePoint,
+  clearResumePoint,
+  noteAudioError,
 } from "../lib/playbackPosition";
 
 const PLAYBACK_STATE_KEY = "sone.playback-state.v1";
@@ -197,13 +207,7 @@ export function AppInitializer() {
   const setUserName = useSetAtom(userNameAtom);
   const setCurrentUserAvatar = useSetAtom(currentUserAvatarAtom);
   const setUserPlaylists = useSetAtom(userPlaylistsAtom);
-  const setFavoriteTrackIds = useSetAtom(favoriteTrackIdsAtom);
-  const setFavoriteVideoIds = useSetAtom(favoriteVideoIdsAtom);
-  const setFavoriteAlbumIds = useSetAtom(favoriteAlbumIdsAtom);
-  const setFavoritePlaylistUuids = useSetAtom(favoritePlaylistUuidsAtom);
-  const setFollowedArtistIds = useSetAtom(followedArtistIdsAtom);
-  const setFavoriteMixIds = useSetAtom(favoriteMixIdsAtom);
-  const setSaveForLaterKeys = useSetAtom(saveForLaterKeysAtom);
+  const setSaveForLaterLoaded = useSetAtom(saveForLaterLoadedAtom);
 
   // ---- Playback atom setters (for restore from localStorage) ----
   const setCurrentTrack = useSetAtom(currentTrackAtom);
@@ -270,24 +274,34 @@ export function AppInitializer() {
   // ================================================================
   // Check GitHub for a newer release on launch; toast up to 3x per version.
   useEffect(() => {
-    invoke<UpdateInfo>("check_for_update")
-      .then((info) => {
-        store.set(updateInfoAtom, info);
-        const { show, next } = shouldShowUpdateToast(
-          info,
-          store.get(updateToastSeenAtom),
-        );
-        if (show) {
-          showToast(`Update available: SONE v${info.latest}`, "info", 30000, {
-            label: "View release",
-            onClick: () => {
-              openUrl(info.url).catch(() => {});
-            },
-          });
-        }
-        if (info.available) store.set(updateToastSeenAtom, next);
+    invoke<boolean>("get_update_check_on_launch")
+      .catch(() => true)
+      .then((enabled) => {
+        if (enabled === false) return;
+        return invoke<UpdateInfo>("check_for_update").then((info) => {
+          recordUpdateCheck(store, info);
+          const { show, next } = shouldShowUpdateToast(
+            info,
+            store.get(updateToastSeenAtom),
+          );
+          if (show) showUpdateToast(info, store, showToast);
+          if (info.available) store.set(updateToastSeenAtom, next);
+        });
       })
       .catch(() => {});
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
+
+  // ================================================================
+  //  PREVIEW NOTICE — the stream is a 30s preview (subscription inactive)
+  // ================================================================
+  useEffect(() => {
+    let armed = true;
+    return store.sub(streamInfoAtom, () => {
+      const step = nextPreviewNotice(store.get(streamInfoAtom), armed);
+      armed = step.armed;
+      if (step.show) showPreviewToast(showToast);
+    });
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
@@ -321,11 +335,7 @@ export function AppInitializer() {
         invoke<boolean>("consume_legacy_auth_notice")
           .then((shouldShow) => {
             if (shouldShow) {
-              showToast(
-                "Old sign-in detection, logout and sign in again with PKCE for lossless quality",
-                "info",
-                10000,
-              );
+              showToast(i18n.t("browse:toast.oldSignIn"), "info", 10000);
             }
           })
           .catch(() => {});
@@ -359,6 +369,9 @@ export function AppInitializer() {
           .catch(() => {});
         invoke<ProxySettings>("get_proxy_settings")
           .then((v) => store.set(proxySettingsAtom, v))
+          .catch(() => {});
+        invoke<boolean>("get_private_session")
+          .then((v) => store.set(privateSessionAtom, v))
           .catch(() => {});
 
         // Playlists (via folders endpoint)
@@ -434,8 +447,8 @@ export function AppInitializer() {
       const proxyEnabled = store.get(proxySettingsAtom).enabled;
       showToast(
         proxyEnabled
-          ? "Network error \u2014 check your proxy settings"
-          : "Network error \u2014 check your internet connection",
+          ? i18n.t("browse:toast.networkErrorProxy")
+          : i18n.t("browse:toast.networkError"),
         "error",
       );
     };
@@ -470,29 +483,39 @@ export function AppInitializer() {
 
     // Favorite IDs — unified endpoint (tracks/albums/artists/playlists in one call)
     // Runs immediately on auth (both saved-token restore AND fresh login).
+    const tracks = loadedSet(store, favoriteTrackIdsAtom);
+    const albums = loadedSet(store, favoriteAlbumIdsAtom);
+    const artists = loadedSet(store, followedArtistIdsAtom);
+    const playlists = loadedSet(store, favoritePlaylistUuidsAtom);
+    const mixes = loadedSet(store, favoriteMixIdsAtom);
+    const videos = loadedSet(store, favoriteVideoIdsAtom);
+    let signedIn = true;
+
     getAllFavoriteIds(userId)
       .then((ids) => {
-        setFavoriteTrackIds(new Set(ids.tracks));
-        setFavoriteAlbumIds(new Set(ids.albums));
-        setFollowedArtistIds(new Set(ids.artists));
-        setFavoritePlaylistUuids(new Set(ids.playlists));
+        tracks.arrive(ids.tracks);
+        albums.arrive(ids.albums);
+        artists.arrive(ids.artists);
+        playlists.arrive(ids.playlists);
       })
       .catch((error) => console.error("Failed to load favorite IDs:", error));
 
     // Mix IDs still separate (v2 endpoint, not in unified response)
     invoke<string[]>("get_favorite_mix_ids")
-      .then((ids) => setFavoriteMixIds(new Set(ids)))
+      .then((ids) => mixes.arrive(ids))
       .catch((error) =>
         console.error("Failed to load favorite mix IDs:", error),
       );
 
     getSaveForLaterIds()
-      .then((refs) => setSaveForLaterKeys(new Set(refs.map(saveForLaterKey))))
+      .then((refs) => {
+        if (signedIn) setSaveForLaterLoaded(refs.map(saveForLaterKey));
+      })
       .catch((e) => console.error("Failed to load Save for Later IDs:", e));
 
     // Video IDs separate (not in unified favorite-ids response)
     invoke<number[]>("get_favorite_video_ids", { userId })
-      .then((ids) => setFavoriteVideoIds(new Set(ids)))
+      .then((ids) => videos.arrive(ids))
       .catch((error) =>
         console.error("Failed to load favorite video IDs:", error),
       );
@@ -515,7 +538,12 @@ export function AppInitializer() {
       });
     }, 2000);
 
-    return () => clearTimeout(timer);
+    return () => {
+      clearTimeout(timer);
+      signedIn = false;
+      for (const s of [tracks, albums, artists, playlists, mixes, videos])
+        s.cancel();
+    };
   }, [isAuthenticated]);
 
   // ================================================================
@@ -815,7 +843,21 @@ export function AppInitializer() {
     };
 
     restore().finally(() => {
-      if (!cancelled) setupPersistence();
+      if (cancelled) return;
+      setupPersistence();
+      // After a reload the backend may still be playing the restored track.
+      invoke<boolean>("is_audio_playing")
+        .then((playing) => {
+          if (
+            playing &&
+            !cancelled &&
+            store.get(currentTrackAtom) &&
+            !store.get(isPlayingAtom)
+          ) {
+            store.set(isPlayingAtom, true);
+          }
+        })
+        .catch(() => {});
     });
 
     return () => {
@@ -1012,11 +1054,12 @@ export function AppInitializer() {
 
   // ================================================================
   //  AUTO-PLAY next track when current finishes
-  //  Listens for the "track-finished" Tauri event emitted by the GStreamer
-  //  bus thread on EOS only (errors emit "audio-error" instead).
+  //  Listens for the "track-finished" Tauri event the audio thread emits on
+  //  the pipeline's end of stream (errors emit "audio-error" instead).
   // ================================================================
   useEffect(() => {
     const unlisten = listen("track-finished", () => {
+      clearResumePoint();
       store.set(streamInfoAtom, null);
       playNext();
     });
@@ -1054,28 +1097,53 @@ export function AppInitializer() {
   //  Async GStreamer bus errors (device busy, pipeline failures, etc.)
   // ================================================================
   useEffect(() => {
-    const unlisten = listen<{ kind: string; message?: string }>(
-      "audio-error",
-      (event) => {
-        store.set(isPlayingAtom, false);
-        const { kind, message } = event.payload;
-        if (kind === "device_disconnected" || kind === "playback_error") {
-          store.set(streamInfoAtom, null);
-        }
-        if (kind === "device_busy") {
-          showToast(
-            "Audio device is busy — close other apps using it",
-            "error",
-          );
-        } else {
-          const display =
-            message && message.length > 80
-              ? message.slice(0, 80) + "…"
-              : message || "Playback error";
-          showToast(display, "error");
-        }
-      },
-    );
+    const unlisten = listen<{
+      kind: string;
+      message?: unknown;
+      cause?: "network" | "ended_early" | "other";
+      position?: number;
+    }>("audio-error", (event) => {
+      noteAudioError();
+      store.set(isPlayingAtom, false);
+      const { kind, cause, position } = event.payload;
+      const message = safeErrorMessage(event.payload.message, "");
+      if (kind === "device_disconnected" || kind === "playback_error") {
+        store.set(streamInfoAtom, null);
+      }
+      const track = store.get(currentTrackAtom);
+      if (typeof position === "number" && track) {
+        setResumePoint(track.id, position);
+        invoke("notify_track_paused").catch(() => {});
+      }
+      if (kind === "device_busy") {
+        showToast(i18n.t("browse:toast.deviceBusy"), "error");
+      } else if (
+        kind === "playback_error" &&
+        (cause === "network" || cause === "ended_early")
+      ) {
+        // The requests that fail alongside the stream would follow this
+        // with a generic network toast saying the same thing.
+        markNetworkErrorShown();
+        showToast(
+          store.get(proxySettingsAtom).enabled
+            ? i18n.t("browse:toast.stoppedProxy")
+            : i18n.t("browse:toast.stoppedStream"),
+          "error",
+        );
+      } else if (
+        kind === "playback_error" &&
+        cause === "other" &&
+        (!message || message.startsWith("Internal data stream error"))
+      ) {
+        showToast(i18n.t("browse:toast.stoppedTrack"), "error");
+      } else {
+        const display =
+          message.length > 80 && !isUserError(event.payload.message)
+            ? message.slice(0, 80) + "…"
+            : message || i18n.t("common:playbackError");
+        showToast(display, "error");
+      }
+    });
     return () => {
       unlisten.then((fn) => fn());
     };
@@ -1089,10 +1157,10 @@ export function AppInitializer() {
       "audio-resampled",
       (event) => {
         const { from, to } = event.payload;
-        const fromKhz = from >= 1000 ? `${from / 1000}kHz` : `${from}Hz`;
-        const toKhz = to >= 1000 ? `${to / 1000}kHz` : `${to}Hz`;
+        const rate = (hz: number) =>
+          hz >= 1000 ? `${formatExactKhz(hz)}kHz` : `${hz}Hz`;
         showToast(
-          `DAC doesn't support ${fromKhz} — resampling to ${toKhz}`,
+          i18n.t("browse:toast.resampling", { from: rate(from), to: rate(to) }),
           "info",
         );
       },
@@ -1110,10 +1178,7 @@ export function AppInitializer() {
       "audio-bit-depth-changed",
       (event) => {
         const { from, to } = event.payload;
-        showToast(
-          `DAC doesn't support ${from} — playing as ${to} (lossless)`,
-          "info",
-        );
+        showToast(i18n.t("browse:toast.formatChanged", { from, to }), "info");
       },
     );
     return () => {
@@ -1136,7 +1201,7 @@ export function AppInitializer() {
               ? "Libre.fm"
               : provider;
       showToast(
-        `${name} session expired — reconnect in Scrobbling settings`,
+        i18n.t("browse:toast.scrobbleExpired", { service: name }),
         "error",
       );
     });
@@ -1152,7 +1217,7 @@ export function AppInitializer() {
   useEffect(() => {
     const handler = (e: Event) => {
       const detail = (e as CustomEvent<string>).detail;
-      showToast(detail || "Playback failed", "error");
+      showToast(detail || i18n.t("common:playbackFailed"), "error");
     };
     window.addEventListener("playback-error", handler);
     return () => window.removeEventListener("playback-error", handler);
@@ -1186,6 +1251,7 @@ export function AppInitializer() {
     });
     const unlistenMprisStop = listen("mpris:stop", () => {
       cancelPendingResume();
+      clearResumePoint();
       invoke("stop_track").catch(() => {});
       store.set(isPlayingAtom, false);
     });
@@ -1412,7 +1478,7 @@ export function AppInitializer() {
           setBitPerfect(false);
         }
         invoke("set_exclusive_mode", { enabled: false }).catch(() => {});
-        showToast("Exclusive output off — takes effect next track");
+        showToast(i18n.t("common:output.exclusiveOff"));
       } else {
         store.set(exclusiveModeAtom, true);
         invoke("set_exclusive_mode", { enabled: true }).catch(() => {});
@@ -1426,7 +1492,7 @@ export function AppInitializer() {
             }
           })
           .catch(() => {});
-        showToast("Exclusive output on — takes effect next track");
+        showToast(i18n.t("common:output.exclusiveOn"));
       }
     },
     toggleBitPerfect: () => {
@@ -1434,7 +1500,7 @@ export function AppInitializer() {
       const isBP = store.get(bitPerfectAtom);
       if (isBP) {
         setBitPerfect(false);
-        showToast("Bit-perfect off — takes effect next track");
+        showToast(i18n.t("common:output.bitPerfectOff"));
       } else {
         const isExclusive = store.get(exclusiveModeAtom);
         if (!isExclusive) {
@@ -1452,7 +1518,7 @@ export function AppInitializer() {
             .catch(() => {});
         }
         setBitPerfect(true);
-        showToast("Bit-perfect on — takes effect next track");
+        showToast(i18n.t("common:output.bitPerfectOn"));
       }
     },
     openSettings: () => {

@@ -96,7 +96,15 @@ import {
   shareMenu,
 } from "./tvMenu";
 import { menuLabel as label, useTvPlaylistAdd } from "./tvPlaylistAdd";
-import { playlistSettled, queuePlaylistEdit } from "./tvPlaylistEdits";
+import i18n from "../../i18n";
+import { playlistSettled } from "../../lib/playlistEdits";
+import { radioTitle } from "../../lib/radioLabel";
+import { sourceLabel } from "../../lib/sourceLabel";
+import {
+  runAll,
+  trackSource,
+  uniqueItems,
+} from "../../hooks/useSelectionActions";
 import type { TvPromptRequest } from "./TvPrompt";
 import { TvQrCode } from "./TvQrCode";
 import { useTvPlayback } from "./useTvPlayback";
@@ -109,11 +117,19 @@ export interface TvMenuHostHandle {
   /** Closes the whole menu, submenus included. */
   close: () => void;
   trackMenu: (track: Track, extra?: TvMenuItem[]) => TvMenuSpec;
+  tracksMenu: (tracks: Track[], extra?: TvMenuItem[]) => TvMenuSpec;
   mediaMenu: (
     item: MediaItemType,
     onItsPage?: boolean,
     context?: { folderId?: string; creatorId?: number },
   ) => TvMenuSpec;
+}
+
+/** What "Add to playlist" adds; each call toasts its own outcome. */
+interface PlaylistTarget {
+  subtitle: string;
+  addTo: (p: Playlist) => Promise<void>;
+  addToNew: (created: Playlist, title: string) => Promise<void>;
 }
 
 /** A playlist's visibility, to send back unchanged with an edit. */
@@ -168,19 +184,14 @@ const TvMenuHost = forwardRef<
   const { playMedia } = useTvPlayback(onPlayed);
   const fav = useFavorites();
   const { save, unsave } = useSaveForLater();
-  const { createPlaylist, updatePlaylist, deletePlaylist } = usePlaylists();
-  // Behind the playlist's other writes; its rows stay as they are.
-  const editPlaylist = useCallback(
-    (uuid: string, title: string, description: string, access: string) =>
-      queuePlaylistEdit(
-        uuid,
-        async () => {
-          await updatePlaylist(uuid, title, description, access);
-        },
-        { details: true },
-      ),
-    [updatePlaylist],
-  );
+  const {
+    createPlaylist,
+    updatePlaylist,
+    deletePlaylist,
+    addTracksToPlaylist,
+  } = usePlaylists();
+  // Queued behind the playlist's other writes; its rows stay as they are.
+  const editPlaylist = updatePlaylist;
   const { createFolder, movePlaylistTo } = useFolders();
   const userId = useAtomValue(authTokensAtom)?.user_id;
   const setAllPlaylists = useSetAtom(allPlaylistsAtom);
@@ -311,15 +322,20 @@ const TvMenuHost = forwardRef<
           showToast(done);
         } catch (err) {
           console.error("[TvMenuHost] failed to move playlist:", err);
-          showToast("Failed to move playlist", "error");
+          showToast(i18n.t("menus:folderPicker.moveFailed"), "error");
         }
       };
       const items: TvMenuItem[] = [];
       if (sourceFolderId && sourceFolderId !== "root") {
         items.push({
-          label: "Playlists (top level)",
+          label: i18n.t("tv:folderPicker.topLevel"),
           icon: FolderInput,
-          onSelect: moveTo("root", `Moved "${playlistLabel}" to Playlists`),
+          onSelect: moveTo(
+            "root",
+            i18n.t("menus:folderPicker.movedToPlaylists", {
+              playlist: playlistLabel,
+            }),
+          ),
         });
       }
       for (const folder of [...recent, ...rest]) {
@@ -328,17 +344,20 @@ const TvMenuHost = forwardRef<
           icon: FolderOpen,
           onSelect: moveTo(
             folder.id,
-            `Moved "${playlistLabel}" to "${shortName(folder.name)}"`,
+            i18n.t("menus:folderPicker.movedToFolder", {
+              playlist: playlistLabel,
+              folder: shortName(folder.name),
+            }),
           ),
         });
       }
       items.push({
-        label: "New folder…",
+        label: i18n.t("tv:folderPicker.new"),
         icon: Plus,
         onSelect: async () => {
           const name = await onPrompt({
-            title: "New folder",
-            confirm: "Create and move",
+            title: i18n.t("tv:folderPicker.newTitle"),
+            confirm: i18n.t("tv:folderPicker.createAndMove"),
           });
           if (!name) return;
           try {
@@ -353,14 +372,23 @@ const TvMenuHost = forwardRef<
               playlistUuid: item.uuid,
               sourceFolderId,
             });
-            showToast(`Moved "${playlistLabel}" to "${shortName(name)}"`);
+            showToast(
+              i18n.t("menus:folderPicker.movedToFolder", {
+                playlist: playlistLabel,
+                folder: shortName(name),
+              }),
+            );
           } catch (err) {
             console.error("[TvMenuHost] failed to create folder:", err);
-            showToast("Failed to create folder", "error");
+            showToast(i18n.t("menus:folder.createFailed"), "error");
           }
         },
       });
-      return { title: "Move to folder", subtitle: item.title, items };
+      return {
+        title: i18n.t("common:moveToFolder"),
+        subtitle: item.title,
+        items,
+      };
     },
     [store, movePlaylistTo, createFolder, onPrompt, showToast],
   );
@@ -393,8 +421,9 @@ const TvMenuHost = forwardRef<
     return s.running;
   }, [userId, setAllPlaylists]);
 
-  const playlistMenu = useCallback(
-    async (track: Track): Promise<TvMenuSpec> => {
+  /** The user's playlists to add to; `target` adds and toasts. */
+  const playlistPicker = useCallback(
+    async (target: PlaylistTarget): Promise<TvMenuSpec> => {
       const loaded = await loadPlaylists();
       const playlists = store.get(allPlaylistsAtom);
       if (!loaded && playlists.length === 0) {
@@ -412,24 +441,15 @@ const TvMenuHost = forwardRef<
       const entry = (p: Playlist): TvMenuItem => ({
         label: p.title,
         icon: recent.includes(p) ? History : ListPlus,
-        onSelect: async () => {
-          try {
-            if (await addOrOffer(p, track)) {
-              showToast(`Added to "${label(p.title)}"`);
-            }
-            pushRecentPlaylistId(p.uuid);
-          } catch {
-            showToast("Couldn't add to playlist", "error");
-          }
-        },
+        onSelect: () => target.addTo(p),
       });
       const newPlaylist: TvMenuItem = {
-        label: "New playlist…",
+        label: i18n.t("tv:playlistPicker.new"),
         icon: Plus,
         onSelect: async () => {
           const title = await onPrompt({
-            title: "New playlist",
-            confirm: "Next",
+            title: i18n.t("tv:playlistPicker.newTitle"),
+            confirm: i18n.t("tv:playlistPicker.continue"),
           });
           if (!title) return;
           const create = async (accessType: string) => {
@@ -437,33 +457,25 @@ const TvMenuHost = forwardRef<
             try {
               created = await createPlaylist(title, "", accessType);
             } catch {
-              showToast("Couldn't create the playlist", "error");
+              showToast(i18n.t("tv:playlistPicker.createFailed"), "error");
               return;
             }
             setAllPlaylists((prev) => [created, ...prev]);
             pushRecentPlaylistId(created.uuid);
-            try {
-              await addToPlaylist(created.uuid, track.id);
-              showToast(`Added to new playlist "${label(title)}"`);
-            } catch {
-              showToast(
-                `Created "${label(title)}" but couldn't add the track`,
-                "error",
-              );
-            }
+            await target.addToNew(created, title);
           };
           // Back here cancels: nothing is created.
           openMenu({
-            title: "New playlist",
+            title: i18n.t("tv:playlistPicker.newTitle"),
             subtitle: label(title),
             items: [
               {
-                label: "Private playlist",
+                label: i18n.t("tv:playlistPicker.private"),
                 icon: Lock,
                 onSelect: () => create("UNLISTED"),
               },
               {
-                label: "Public playlist",
+                label: i18n.t("tv:playlistPicker.public"),
                 icon: Globe,
                 onSelect: () => create("PUBLIC"),
               },
@@ -472,13 +484,13 @@ const TvMenuHost = forwardRef<
         },
       };
       const search: TvMenuItem = {
-        label: "Search…",
+        label: i18n.t("tv:playlistPicker.search"),
         icon: Search,
         ask: {
           prompt: {
-            title: "Search playlists",
-            confirm: "Search",
-            placeholder: "Playlist name",
+            title: i18n.t("tv:playlistPicker.searchTitle"),
+            confirm: i18n.t("common:search"),
+            placeholder: i18n.t("tv:playlistPicker.searchHint"),
           },
           submenu: (text) => {
             const q = text.toLowerCase();
@@ -486,24 +498,32 @@ const TvMenuHost = forwardRef<
               p.title.toLowerCase().includes(q),
             );
             return {
-              title: `Playlists matching "${label(text)}"`,
-              subtitle: track.title,
+              title: i18n.t("tv:playlistPicker.matching", {
+                query: label(text),
+              }),
+              subtitle: target.subtitle,
               items:
                 found.length > 0
                   ? found.map(entry)
-                  : [{ label: `No playlists match "${label(text)}"` }],
+                  : [
+                      {
+                        label: i18n.t("tv:playlistPicker.noMatches", {
+                          query: label(text),
+                        }),
+                      },
+                    ],
             };
           },
         },
       };
       return {
-        title: "Add to playlist",
-        subtitle: track.title,
+        title: i18n.t("common:addToPlaylist"),
+        subtitle: target.subtitle,
         items: [
           newPlaylist,
           ...(ordered.length > 0
             ? [search, ...ordered.map(entry)]
-            : [{ label: "You have no playlists yet" }]),
+            : [{ label: i18n.t("tv:playlistPicker.empty") }]),
         ],
       };
     },
@@ -512,8 +532,6 @@ const TvMenuHost = forwardRef<
       userId,
       loadPlaylists,
       setAllPlaylists,
-      addToPlaylist,
-      addOrOffer,
       createPlaylist,
       onPrompt,
       openMenu,
@@ -521,25 +539,123 @@ const TvMenuHost = forwardRef<
     ],
   );
 
+  const playlistMenu = useCallback(
+    (track: Track) =>
+      playlistPicker({
+        subtitle: track.title,
+        addTo: async (p) => {
+          try {
+            if (await addOrOffer(p, track)) {
+              showToast(
+                i18n.t("menus:playlistPicker.addedTo", {
+                  playlist: label(p.title),
+                }),
+              );
+            }
+            pushRecentPlaylistId(p.uuid);
+          } catch {
+            showToast(i18n.t("tv:playlistPicker.addFailed"), "error");
+          }
+        },
+        addToNew: async (created, title) => {
+          try {
+            await addToPlaylist(created.uuid, track.id);
+            showToast(
+              i18n.t("tv:playlistPicker.addedToNew", {
+                playlist: label(title),
+              }),
+            );
+          } catch {
+            showToast(
+              i18n.t("tv:playlistPicker.createdWithoutTrack", {
+                playlist: label(title),
+              }),
+              "error",
+            );
+          }
+        },
+      }),
+    [playlistPicker, addOrOffer, addToPlaylist, showToast],
+  );
+
+  /** Several songs at once: each once, and the ones already there skipped. */
+  const playlistMenuForAll = useCallback(
+    (tracks: Track[], subtitle: string) => {
+      const ids = [...new Set(tracks.map((t) => t.id))];
+      return playlistPicker({
+        subtitle,
+        addTo: async (p) => {
+          try {
+            const added = await addTracksToPlaylist(p.uuid, ids, "SKIP");
+            pushRecentPlaylistId(p.uuid);
+            const count = added.length;
+            const skipped = ids.length - count;
+            const playlist = label(p.title);
+            showToast(
+              count === 0
+                ? i18n.t("menus:playlistPicker.alreadyIn", { playlist })
+                : skipped > 0
+                  ? i18n.t("tv:playlistPicker.addedSomeSongs", {
+                      count,
+                      playlist,
+                      alreadyThere: i18n.t("tv:playlistPicker.alreadyThere", {
+                        count: skipped,
+                      }),
+                    })
+                  : i18n.t("tv:playlistPicker.addedSongs", { count, playlist }),
+            );
+          } catch {
+            showToast(i18n.t("tv:playlistPicker.addFailed"), "error");
+          }
+        },
+        addToNew: async (created, title) => {
+          try {
+            const added = await addTracksToPlaylist(created.uuid, ids, "SKIP");
+            showToast(
+              i18n.t("tv:playlistPicker.addedSongsToNew", {
+                count: added.length,
+                playlist: label(title),
+              }),
+            );
+          } catch {
+            showToast(
+              i18n.t("tv:playlistPicker.createdWithoutSongs", {
+                playlist: label(title),
+              }),
+              "error",
+            );
+          }
+        },
+      });
+    },
+    [playlistPicker, addTracksToPlaylist, showToast],
+  );
+
   const saveForLaterItem = useCallback(
     (target: SaveForLaterRef, title: string): TvMenuItem => {
       const saved =
         store.get(saveForLaterKeysAtom)?.has(saveForLaterKey(target)) ?? false;
       return {
-        label: saved ? "Remove from Save for Later" : "Save for Later",
+        label: saved
+          ? i18n.t("common:saveForLater.remove")
+          : i18n.t("common:saveForLater.add"),
         icon: Bookmark,
         checked: saved,
         onSelect: async () => {
           try {
             if (saved) {
               await unsave(target);
-              showToast(`Removed "${label(title)}" from Save for Later`);
+              showToast(
+                i18n.t("common:saveForLater.removed", { title: label(title) }),
+              );
             } else {
               await save(target);
-              showToast(`Saved "${label(title)}" for later`);
+              showToast(
+                i18n.t("common:saveForLater.saved", { title: label(title) }),
+              );
             }
           } catch {
-            showToast("Failed to update Save for Later", "error");
+            showToast(i18n.t("common:saveForLater.failed"), "error");
           }
         },
       };
@@ -569,25 +685,31 @@ const TvMenuHost = forwardRef<
       );
       const items: TvMenuItem[] = [
         {
-          label: "Play next",
+          label: i18n.t("common:playNext"),
           icon: ListStart,
           onSelect: () => {
             playNextInQueue(track, source);
-            showToast(`"${label(track.title)}" will play next`);
+            showToast(
+              i18n.t("menus:willPlayNext", { title: label(track.title) }),
+            );
           },
         },
         {
-          label: "Add to queue",
+          label: i18n.t("common:addToQueue"),
           icon: ListEnd,
           onSelect: () => {
             addToQueue(track, source);
-            showToast(`Added "${label(track.title)}" to queue`);
+            showToast(
+              i18n.t("common:addedToQueue", { title: label(track.title) }),
+            );
           },
         },
       ];
       if (isVideo) {
         items.push({
-          label: liked ? "Remove from collection" : "Add to collection",
+          label: liked
+            ? i18n.t("tv:collection.remove")
+            : i18n.t("tv:collection.add"),
           icon: Heart,
           checked: liked,
           onSelect: async () => {
@@ -595,7 +717,7 @@ const TvMenuHost = forwardRef<
               if (liked) await fav.removeFavoriteVideo(track.id);
               else await fav.addFavoriteVideo(track.id);
             } catch {
-              showToast("Couldn't update your collection", "error");
+              showToast(i18n.t("tv:collection.updateFailed"), "error");
             }
           },
         });
@@ -603,12 +725,14 @@ const TvMenuHost = forwardRef<
       } else {
         items.push(
           {
-            label: "Add to playlist",
+            label: i18n.t("common:addToPlaylist"),
             icon: ListPlus,
             submenu: () => playlistMenu(track),
           },
           {
-            label: liked ? "Remove from Loved Tracks" : "Add to Loved Tracks",
+            label: liked
+              ? i18n.t("common:removeFromLovedTracks")
+              : i18n.t("common:addToLovedTracks"),
             icon: Heart,
             checked: liked,
             onSelect: async () => {
@@ -616,13 +740,13 @@ const TvMenuHost = forwardRef<
                 if (liked) await fav.removeFavoriteTrack(track.id);
                 else await fav.addFavoriteTrack(track.id, track);
               } catch {
-                showToast("Couldn't update Loved Tracks", "error");
+                showToast(i18n.t("tv:lovedTracksFailed"), "error");
               }
             },
           },
           saveForLaterItem(refForTrack(track), track.title),
           {
-            label: "Track radio",
+            label: i18n.t("tv:menu.trackRadio"),
             icon: Radio,
             onSelect: async () => {
               let mixId = track.mixes?.TRACK_MIX;
@@ -632,15 +756,21 @@ const TvMenuHost = forwardRef<
                   .catch(() => undefined);
               }
               if (!mixId) {
-                showToast("Track radio unavailable", "info");
+                showToast(i18n.t("menus:track.radioUnavailable"), "info");
                 return;
               }
               const artist = track.artists?.[0] ?? track.artist;
+              const storedName = `${track.title} Radio`;
               onNavigate({
                 type: "mix",
                 mixId,
-                title: `${track.title} Radio`,
+                title: storedName,
                 mixType: "TRACK_MIX",
+                radioOf: {
+                  kind: "track",
+                  name: track.title,
+                  artistName: artist?.name,
+                },
                 artist: artist
                   ? { id: artist.id, name: artist.name }
                   : undefined,
@@ -649,12 +779,12 @@ const TvMenuHost = forwardRef<
           },
         );
         items.push({
-          label: "Credits",
+          label: i18n.t("common:credits"),
           icon: Users,
           submenu: async () => {
             const credits = await getTrackCredits(track.id);
             return {
-              title: "Credits",
+              title: i18n.t("common:credits"),
               subtitle: track.title,
               wide: true,
               // One line per role, e.g. "Producer: A, B"; for reading only.
@@ -668,7 +798,7 @@ const TvMenuHost = forwardRef<
                     }))
                   : [
                       {
-                        label: "No credits available for this track",
+                        label: i18n.t("player:credits.empty"),
                         multiline: true,
                       },
                     ],
@@ -677,7 +807,7 @@ const TvMenuHost = forwardRef<
         });
         if (track.album?.id) {
           items.push({
-            label: "Go to album",
+            label: i18n.t("tv:menu.goToAlbum"),
             icon: Album,
             onSelect: () =>
               onNavigate({
@@ -691,16 +821,16 @@ const TvMenuHost = forwardRef<
           onNavigate({ type: "artist", id: a.id, name: a.name });
         if (artists.length === 1) {
           items.push({
-            label: "Go to artist",
+            label: i18n.t("tv:menu.goToArtist"),
             icon: User,
             onSelect: goTo(artists[0]),
           });
         } else if (artists.length > 1) {
           items.push({
-            label: "Go to artist",
+            label: i18n.t("tv:menu.goToArtist"),
             icon: User,
             submenu: () => ({
-              title: "Go to artist",
+              title: i18n.t("tv:menu.goToArtist"),
               subtitle: track.title,
               items: artists.map((a) => ({
                 label: a.name,
@@ -712,7 +842,7 @@ const TvMenuHost = forwardRef<
         }
       }
       items.push({
-        label: "Share",
+        label: i18n.t("common:share"),
         icon: Share,
         submenu: () =>
           shareMenu(
@@ -742,13 +872,108 @@ const TvMenuHost = forwardRef<
     ],
   );
 
+  const tracksMenu = useCallback(
+    (tracks: Track[], extra: TvMenuItem[] = []): TvMenuSpec => {
+      const subtitle =
+        tracks
+          .slice(0, 3)
+          .map((t) => t.title)
+          .join(", ") + (tracks.length > 3 ? "…" : "");
+      const isVideo = (t: Track) => t.itemType === "video";
+      const loved = (t: Track) =>
+        store
+          .get(isVideo(t) ? favoriteVideoIdsAtom : favoriteTrackIdsAtom)
+          .has(t.id);
+      const unique = uniqueItems(tracks);
+      const unlove = unique.length > 0 && unique.every(loved);
+      return {
+        title: i18n.t("common:count.songs", { count: tracks.length }),
+        subtitle,
+        items: [
+          {
+            label: i18n.t("common:playNext"),
+            icon: ListStart,
+            onSelect: () => {
+              for (const t of [...tracks].reverse()) {
+                playNextInQueue(t, trackSource(t));
+              }
+              showToast(
+                i18n.t("menus:selection.willPlayNext", {
+                  count: tracks.length,
+                }),
+              );
+            },
+          },
+          {
+            label: i18n.t("common:addToQueue"),
+            icon: ListEnd,
+            onSelect: () => {
+              for (const t of tracks) addToQueue(t, trackSource(t));
+              showToast(
+                i18n.t("menus:selection.addedToQueue", {
+                  count: tracks.length,
+                }),
+              );
+            },
+          },
+          {
+            label: i18n.t("common:addToPlaylist"),
+            icon: ListPlus,
+            submenu: () => playlistMenuForAll(tracks, subtitle),
+          },
+          {
+            label: unlove
+              ? i18n.t("common:removeFromLovedTracks")
+              : i18n.t("common:addToLovedTracks"),
+            icon: Heart,
+            checked: unlove,
+            onSelect: async () => {
+              const targets = unlove ? unique : unique.filter((t) => !loved(t));
+              const failed = await runAll(targets, (t) => {
+                if (unlove) {
+                  return isVideo(t)
+                    ? fav.removeFavoriteVideo(t.id)
+                    : fav.removeFavoriteTrack(t.id);
+                }
+                return isVideo(t)
+                  ? fav.addFavoriteVideo(t.id)
+                  : fav.addFavoriteTrack(t.id, t);
+              });
+              const done = targets.length - failed;
+              if (failed > 0) {
+                const count = targets.length;
+                showToast(
+                  unlove
+                    ? i18n.t("menus:selection.unlovedSome", { done, count })
+                    : i18n.t("menus:selection.lovedSome", { done, count }),
+                  "error",
+                );
+              } else if (unlove) {
+                showToast(i18n.t("menus:selection.unloved", { count: done }));
+              } else {
+                showToast(i18n.t("menus:selection.loved", { count: done }));
+              }
+            },
+          },
+          ...extra,
+        ],
+      };
+    },
+    [store, fav, addToQueue, playNextInQueue, playlistMenuForAll, showToast],
+  );
+
   const mediaMenu = useCallback(
     (
       item: MediaItemType,
       onItsPage = false,
       context?: { folderId?: string; creatorId?: number },
     ): TvMenuSpec => {
-      const name = item.type === "artist" ? item.name : item.title;
+      const name =
+        item.type === "artist"
+          ? sourceLabel(item)
+          : item.type === "mix" && item.radioOf
+            ? radioTitle(item.radioOf)
+            : item.title;
       const open = actionForMedia(item);
       const withTracks = async (fn: (tracks: Track[]) => void, msg: string) => {
         try {
@@ -757,12 +982,12 @@ const TvMenuHost = forwardRef<
           fn(tracks);
           showToast(msg);
         } catch {
-          showToast("Couldn't load the tracks", "error");
+          showToast(i18n.t("tv:menu.tracksLoadFailed"), "error");
         }
       };
       const items: TvMenuItem[] = [
         {
-          label: "Play",
+          label: i18n.t("common:play"),
           icon: Play,
           onSelect: () => void playMedia(item),
         },
@@ -770,7 +995,7 @@ const TvMenuHost = forwardRef<
       if (item.type !== "video") {
         items.push(
           {
-            label: "Play next",
+            label: i18n.t("common:playNext"),
             icon: ListStart,
             onSelect: () =>
               withTracks(
@@ -780,16 +1005,16 @@ const TvMenuHost = forwardRef<
                     playNextInQueue(tracks[i]);
                   }
                 },
-                `"${label(name)}" will play next`,
+                i18n.t("menus:willPlayNext", { title: label(name) }),
               ),
           },
           {
-            label: "Add to queue",
+            label: i18n.t("common:addToQueue"),
             icon: ListEnd,
             onSelect: () =>
               withTracks(
                 (tracks) => tracks.forEach((t) => addToQueue(t)),
-                `Added "${label(name)}" to queue`,
+                i18n.t("common:addedToQueue", { title: label(name) }),
               ),
           },
         );
@@ -797,7 +1022,7 @@ const TvMenuHost = forwardRef<
 
       if (item.type === "playlist") {
         items.push({
-          label: "Move to folder",
+          label: i18n.t("common:moveToFolder"),
           icon: FolderInput,
           submenu: () => folderMenu(item, context?.folderId),
         });
@@ -809,7 +1034,9 @@ const TvMenuHost = forwardRef<
             const on = store.get(favoriteAlbumIdsAtom).has(item.id);
             return {
               on,
-              label: on ? "Remove from collection" : "Add to collection",
+              label: on
+                ? i18n.t("tv:collection.remove")
+                : i18n.t("tv:collection.add"),
               run: () =>
                 on
                   ? fav.removeFavoriteAlbum(item.id)
@@ -827,7 +1054,9 @@ const TvMenuHost = forwardRef<
             const on = store.get(favoritePlaylistUuidsAtom).has(item.uuid);
             return {
               on,
-              label: on ? "Remove from collection" : "Add to collection",
+              label: on
+                ? i18n.t("tv:collection.remove")
+                : i18n.t("tv:collection.add"),
               run: () =>
                 on
                   ? fav.removeFavoritePlaylist(item.uuid)
@@ -842,7 +1071,9 @@ const TvMenuHost = forwardRef<
             const on = store.get(favoriteMixIdsAtom).has(item.mixId);
             return {
               on,
-              label: on ? "Remove from collection" : "Add to collection",
+              label: on
+                ? i18n.t("tv:collection.remove")
+                : i18n.t("tv:collection.add"),
               run: () =>
                 on
                   ? fav.removeFavoriteMix(item.mixId)
@@ -863,7 +1094,9 @@ const TvMenuHost = forwardRef<
             const on = store.get(favoriteVideoIdsAtom).has(item.id);
             return {
               on,
-              label: on ? "Remove from collection" : "Add to collection",
+              label: on
+                ? i18n.t("tv:collection.remove")
+                : i18n.t("tv:collection.add"),
               run: () =>
                 on
                   ? fav.removeFavoriteVideo(item.id)
@@ -874,7 +1107,7 @@ const TvMenuHost = forwardRef<
             const on = store.get(followedArtistIdsAtom).has(item.id);
             return {
               on,
-              label: on ? "Unfollow" : "Follow",
+              label: on ? i18n.t("tv:menu.unfollow") : i18n.t("common:follow"),
               run: () =>
                 on ? fav.unfollowArtist(item.id) : fav.followArtist(item.id),
             };
@@ -889,14 +1122,14 @@ const TvMenuHost = forwardRef<
           try {
             await toggle.run();
           } catch {
-            showToast("Couldn't update your collection", "error");
+            showToast(i18n.t("tv:collection.updateFailed"), "error");
           }
         },
       });
       const saveRef = refForMedia(item);
       if (saveRef) items.push(saveForLaterItem(saveRef, name));
       items.push({
-        label: "Share",
+        label: i18n.t("common:share"),
         icon: Share,
         submenu: () => shareMenu(getShareUrl(item), name),
       });
@@ -916,19 +1149,19 @@ const TvMenuHost = forwardRef<
         const current = listed?.title || item.title;
         items.push(
           {
-            label: "Edit details",
+            label: i18n.t("tv:playlistEdit.title"),
             icon: Pencil,
             submenu: () => ({
-              title: "Edit details",
+              title: i18n.t("tv:playlistEdit.title"),
               subtitle: label(current),
               items: [
                 {
-                  label: "Name…",
+                  label: i18n.t("tv:playlistEdit.name"),
                   onSelect: async () => {
                     const title = await onPrompt({
-                      title: "Name",
+                      title: i18n.t("tv:playlistEdit.nameTitle"),
                       initial: current,
-                      confirm: "Save",
+                      confirm: i18n.t("common:save"),
                     });
                     if (!title || title === current) return;
                     try {
@@ -945,14 +1178,21 @@ const TvMenuHost = forwardRef<
                           p.uuid === item.uuid ? { ...p, title } : p,
                         ),
                       );
-                      showToast(`Renamed to "${label(title)}"`);
+                      showToast(
+                        i18n.t("tv:playlistEdit.renamed", {
+                          name: label(title),
+                        }),
+                      );
                     } catch {
-                      showToast("Couldn't rename the playlist", "error");
+                      showToast(
+                        i18n.t("tv:playlistEdit.renameFailed"),
+                        "error",
+                      );
                     }
                   },
                 },
                 {
-                  label: "Description…",
+                  label: i18n.t("tv:playlistEdit.description"),
                   onSelect: async () => {
                     // Asked at once from the stored description (its page
                     // refreshes it as it loads), so the prompt takes over
@@ -966,7 +1206,10 @@ const TvMenuHost = forwardRef<
                       try {
                         details = await getPlaylistDetails(item.uuid);
                       } catch {
-                        showToast("Couldn't load the playlist", "error");
+                        showToast(
+                          i18n.t("tv:playlistEdit.loadFailed"),
+                          "error",
+                        );
                         return;
                       }
                     }
@@ -975,10 +1218,10 @@ const TvMenuHost = forwardRef<
                     // Multi-line and untrimmed, so its line breaks and an
                     // untouched text come back exactly as they were.
                     const description = await onPrompt({
-                      title: "Description",
+                      title: i18n.t("tv:playlistEdit.descriptionTitle"),
                       initial: before,
-                      confirm: "Save",
-                      placeholder: "Description",
+                      confirm: i18n.t("common:save"),
+                      placeholder: i18n.t("tv:playlistEdit.descriptionTitle"),
                       allowEmpty: true,
                       trim: false,
                       multiline: true,
@@ -1000,9 +1243,12 @@ const TvMenuHost = forwardRef<
                           p.uuid === item.uuid ? { ...p, description } : p,
                         ),
                       );
-                      showToast("Description saved");
+                      showToast(i18n.t("tv:playlistEdit.descriptionSaved"));
                     } catch {
-                      showToast("Couldn't save the description", "error");
+                      showToast(
+                        i18n.t("tv:playlistEdit.descriptionFailed"),
+                        "error",
+                      );
                     }
                   },
                 },
@@ -1010,13 +1256,15 @@ const TvMenuHost = forwardRef<
             }),
           },
           {
-            label: "Delete playlist",
+            label: i18n.t("common:deletePlaylist"),
             icon: Trash2,
             submenu: () =>
               confirmMenu({
-                title: `Delete "${label(name)}"?`,
-                subtitle: "This can't be undone.",
-                confirmLabel: "Delete",
+                title: i18n.t("tv:playlistEdit.deleteTitle", {
+                  name: label(name),
+                }),
+                subtitle: i18n.t("tv:playlistEdit.deleteMessage"),
+                confirmLabel: i18n.t("common:delete"),
                 icon: Trash2,
                 onConfirm: async () => {
                   try {
@@ -1027,9 +1275,11 @@ const TvMenuHost = forwardRef<
                       prev.filter((p) => p.uuid !== item.uuid),
                     );
                     onPlaylistDeleted(item.uuid);
-                    showToast(`Deleted "${label(name)}"`);
+                    showToast(
+                      i18n.t("menus:media.deleted", { title: label(name) }),
+                    );
                   } catch {
-                    showToast("Couldn't delete the playlist", "error");
+                    showToast(i18n.t("tv:playlistEdit.deleteFailed"), "error");
                   }
                 },
               }),
@@ -1040,12 +1290,12 @@ const TvMenuHost = forwardRef<
       if (open.kind === "open" && !onItsPage) {
         const what =
           item.type === "artist"
-            ? "Go to artist"
+            ? i18n.t("tv:menu.goToArtist")
             : item.type === "album"
-              ? "Open album"
+              ? i18n.t("tv:menu.openAlbum")
               : item.type === "playlist"
-                ? "Open playlist"
-                : "Open mix";
+                ? i18n.t("tv:menu.openPlaylist")
+                : i18n.t("tv:menu.openMix");
         items.push({
           label: what,
           icon: ChevronRight,
@@ -1074,7 +1324,7 @@ const TvMenuHost = forwardRef<
                 ? item.subtitle
                 : item.type === "video"
                   ? item.artist
-                  : "Artist",
+                  : i18n.t("common:media.artist"),
         image,
         round: item.type === "artist",
         items,
@@ -1119,9 +1369,10 @@ const TvMenuHost = forwardRef<
       back: () => setStack((s) => s.slice(0, -1)),
       close,
       trackMenu,
+      tracksMenu,
       mediaMenu,
     }),
-    [openMenu, close, trackMenu, mediaMenu],
+    [openMenu, close, trackMenu, tracksMenu, mediaMenu],
   );
 
   const openSubmenu = async (
@@ -1137,7 +1388,7 @@ const TvMenuHost = forwardRef<
       openers.current[stackRef.current.length - 1] = index;
       setStack((s) => [...s, next]);
     } catch {
-      showToast("Couldn't load", "error");
+      showToast(i18n.t("tv:menu.loadFailed"), "error");
     } finally {
       setLoadingFor((cur) => (cur === from ? null : cur));
     }
@@ -1145,7 +1396,7 @@ const TvMenuHost = forwardRef<
 
   const select = async (item: TvMenuItem, index: number) => {
     const from = stackRef.current[stackRef.current.length - 1];
-    if (loadingFor === from) return;
+    if (loadingFor === from || item.disabled) return;
     if (item.submenu) return openSubmenu(from, index, item.submenu);
     if (item.ask) {
       // The prompt opens over the menu, which stays for Back.
@@ -1216,7 +1467,7 @@ const TvMenuHost = forwardRef<
           <div className="flex justify-center mb-[1.4rem]">
             <TvQrCode
               value={spec.qr}
-              label="Link code"
+              label={i18n.t("tv:link.code")}
               className="w-[14rem] h-[14rem]"
             />
           </div>
@@ -1224,13 +1475,14 @@ const TvMenuHost = forwardRef<
         <div className="flex flex-col gap-[0.2rem]">
           {spec.items.map((item, i) => {
             const Icon = item.icon;
-            const actionable = !!(item.onSelect || item.submenu || item.ask);
+            const actionable =
+              !item.disabled && !!(item.onSelect || item.submenu || item.ask);
             const lines = item.detail !== undefined || item.note !== undefined;
             // Read, not chosen: the path rows take no focus.
             if (item.path) {
               return (
                 <div
-                  key={`${item.label}:${i}`}
+                  key={`${item.id ?? ""}:${i}`}
                   className={`grid w-full grid-cols-[1.65rem_7rem_minmax(0,1fr)] items-center gap-x-[0.75rem] px-[0.6rem] ${
                     item.path.kind === "change"
                       ? "py-[0.3rem]"
@@ -1243,7 +1495,7 @@ const TvMenuHost = forwardRef<
             }
             return (
               <button
-                key={`${item.label}:${i}`}
+                key={`${item.id ?? ""}:${i}`}
                 data-tv-focusable
                 role="menuitem"
                 aria-disabled={(!actionable && !item.info) || undefined}
@@ -1344,6 +1596,11 @@ function MenuVerdict({ verdict }: { verdict: TvMenuVerdict }) {
       {verdict.facts && (
         <div className="mt-[0.33rem] text-[0.8rem] text-th-text-secondary">
           {verdict.facts}
+        </div>
+      )}
+      {verdict.note && (
+        <div className="mt-[0.33rem] text-[0.8rem] font-semibold text-th-error">
+          {verdict.note}
         </div>
       )}
     </div>

@@ -1,4 +1,6 @@
 import { ReactNode } from "react";
+import { useTranslation } from "react-i18next";
+import { mediaGridRef } from "../lib/containerColumns";
 
 interface MediaGridProps {
   children: ReactNode;
@@ -7,8 +9,14 @@ interface MediaGridProps {
 /** Responsive grid container for media cards. */
 export default function MediaGrid({ children }: MediaGridProps) {
   return (
-    <div className="@container">
-      <div className="grid grid-cols-1 @sm:grid-cols-2 @lg:grid-cols-3 @3xl:grid-cols-4 @5xl:grid-cols-5 @7xl:grid-cols-6 gap-5">
+    <div className="@container" ref={mediaGridRef}>
+      <div
+        className="grid gap-5"
+        style={{
+          gridTemplateColumns:
+            "repeat(var(--media-grid-cols, 1), minmax(0, 1fr))",
+        }}
+      >
         {children}
       </div>
     </div>
@@ -39,15 +47,16 @@ export function MediaGridSkeleton({ count = 18 }: { count?: number }) {
 
 /** Empty state for the media grid. */
 export function MediaGridEmpty({
-  message = "No items found",
+  message,
   hint,
 }: {
   message?: string;
   hint?: string;
 }) {
+  const { t } = useTranslation("browse");
   return (
     <div className="text-center py-12">
-      <p className="text-th-text-muted text-sm">{message}</p>
+      <p className="text-th-text-muted text-sm">{message ?? t("grid.empty")}</p>
       {hint && <p className="text-th-text-faint text-xs mt-1">{hint}</p>}
     </div>
   );
@@ -55,9 +64,10 @@ export function MediaGridEmpty({
 
 /** Error state for the media grid. */
 export function MediaGridError({ error }: { error: string }) {
+  const { t } = useTranslation("browse");
   return (
     <div className="text-center py-12">
-      <p className="text-th-text-muted text-sm">Failed to load content</p>
+      <p className="text-th-text-muted text-sm">{t("grid.loadFailed")}</p>
       <p className="text-th-text-faint text-xs mt-1">{error}</p>
     </div>
   );

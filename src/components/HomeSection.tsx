@@ -1,4 +1,5 @@
 import { useRef, useState, useCallback } from "react";
+import { useTranslation } from "react-i18next";
 import { openUrl } from "@tauri-apps/plugin-opener";
 import {
   Play,
@@ -41,12 +42,14 @@ import ExplicitBadge from "./ExplicitBadge";
 import AiBadge from "./AiBadge";
 import { useContentPrefs } from "../hooks/useContentPrefs";
 import { isContentBlocked } from "../lib/contentFilter";
+import { cardScrollRef } from "../lib/containerColumns";
 
 interface HomeSectionProps {
   section: HomeSectionType;
 }
 
 export default function HomeSection({ section }: HomeSectionProps) {
+  const { t } = useTranslation();
   const { playFromSource } = usePlaybackActions();
   const playMedia = useMediaPlay();
   const {
@@ -223,8 +226,10 @@ export default function HomeSection({ section }: HomeSectionProps) {
     }
   };
 
+  // The title check covers saved pages without a module id.
   const isCompactGrid =
     section.sectionType === "COMPACT_GRID_CARD" ||
+    section.moduleId === "CONTINUE_LISTEN_TO" ||
     section.title === "Recently played";
   // Rendering a mixed row as a track list hands albums and playlists to
   // playFromSource, which cannot play them.
@@ -332,14 +337,14 @@ export default function HomeSection({ section }: HomeSectionProps) {
               onClick={() => navigateToViewAll(section.title, section.apiPath!)}
               className="text-[13px] font-bold text-th-text-muted hover:text-th-text-primary uppercase tracking-wider transition-colors ml-2"
             >
-              View all
+              {t("viewAll")}
             </button>
           )}
         </div>
       </div>
 
       {/* Horizontal scroll row */}
-      <div className="card-scroll">
+      <div className="card-scroll" ref={cardScrollRef}>
         <div
           ref={scrollRef}
           onScroll={handleScroll}
@@ -360,7 +365,9 @@ export default function HomeSection({ section }: HomeSectionProps) {
                   subtitleOverride={promo.shortSubHeader ?? ""}
                   imageOverride={
                     <TidalImage
-                      src={getTidalPromoImageUrl(promo.imageURL || promo.imageId)}
+                      src={getTidalPromoImageUrl(
+                        promo.imageURL || promo.imageId,
+                      )}
                       alt={promoTitle}
                       className="w-full max-w-none h-full object-cover transition-[width,height,margin] duration-500 group-hover:w-[105%] group-hover:h-[105%] group-hover:-mx-[2.5%] group-hover:-my-[1.8182%]"
                     />
@@ -481,9 +488,11 @@ export default function HomeSection({ section }: HomeSectionProps) {
                 showExplicit
                 isFavorited={isFavorited}
                 onFavoriteToggle={onFavoriteToggle}
-                widthClass={isVideo ? "card-scroll-item-video" : "card-scroll-item"}
+                widthClass={
+                  isVideo ? "card-scroll-item-video" : "card-scroll-item"
+                }
                 {...(myTracks && {
-                  titleOverride: "Loved Tracks",
+                  titleOverride: t("lovedTracks"),
                   imageOverride: (
                     <div className="w-full h-full flex items-center justify-center bg-gradient-to-br from-[#450af5] via-[#8e2de2] to-[#00d2ff]">
                       <Heart size={40} className="text-white" fill="white" />
@@ -517,6 +526,7 @@ function TrackListSection({
   section: HomeSectionType;
   items: any[];
 }) {
+  const { t } = useTranslation();
   const { playFromSource } = usePlaybackActions();
   const { navigateToAlbum, navigateToViewAll, navigateToFavorites } =
     useNavigation();
@@ -570,7 +580,7 @@ function TrackListSection({
             onClick={() => navigateToViewAll(section.title, section.apiPath!)}
             className="text-[13px] font-bold text-th-text-muted hover:text-th-text-primary uppercase tracking-wider transition-colors"
           >
-            View all
+            {t("viewAll")}
           </button>
         )}
       </div>
@@ -634,7 +644,7 @@ function TrackListSection({
                 <div className="flex items-center gap-1.5 min-w-0">
                   <p className="text-[14px] text-th-text-primary truncate font-medium min-w-0">
                     {myTracks ? (
-                      "Loved Tracks"
+                      t("lovedTracks")
                     ) : item.album ? (
                       <span
                         className="hover:underline"
@@ -657,7 +667,7 @@ function TrackListSection({
                 </div>
                 <p className="text-[12px] text-th-text-muted truncate">
                   {myTracks ? (
-                    "Collection"
+                    t("collection")
                   ) : (
                     <>
                       {(item.artist || item.artists?.[0]) && (
@@ -715,6 +725,7 @@ function CompactGridSection({
   typeHint?: string;
   onItemClick: (item: any) => void;
 }) {
+  const { t } = useTranslation(["common", "browse"]);
   const { navigateToViewAll, navigateToAlbum } = useNavigation();
   const { playFromSource } = usePlaybackActions();
   const contentPrefs = useContentPrefs();
@@ -836,7 +847,7 @@ function CompactGridSection({
             onClick={() => navigateToViewAll(section.title, section.apiPath!)}
             className="text-[13px] font-bold text-th-text-muted hover:text-th-text-primary uppercase tracking-wider transition-colors"
           >
-            View all
+            {t("viewAll")}
           </button>
         )}
       </div>
@@ -893,7 +904,9 @@ function CompactGridSection({
                 )}
                 {canPlay && (
                   <button
-                    aria-label={`Play ${getItemTitle(item)}`}
+                    aria-label={t("browse:playItem", {
+                      title: getItemTitle(item),
+                    })}
                     onClick={(e) => handlePlay(e, item)}
                     className="absolute inset-0 bg-black/40 flex items-center justify-center opacity-0 group-hover:opacity-100 focus-visible:opacity-100 transition-opacity cursor-pointer"
                   >
@@ -909,7 +922,7 @@ function CompactGridSection({
                 <div className="flex items-center gap-1.5 min-w-0">
                   <p className="text-[14px] text-th-text-primary truncate font-medium min-w-0">
                     {myTracks ? (
-                      "Loved Tracks"
+                      t("lovedTracks")
                     ) : isTrack && item.album ? (
                       <span className="hover:underline">
                         {getItemTitle(item)}
@@ -923,7 +936,7 @@ function CompactGridSection({
                 </div>
                 <p className="text-[12px] text-th-text-muted truncate">
                   {myTracks ? (
-                    "Collection"
+                    t("collection")
                   ) : isTrack && (item.artist || item.artists?.[0]) ? (
                     <TrackArtists
                       artists={item.artists}

@@ -14,6 +14,12 @@ use tauri::Emitter;
 use tokio::sync::{Mutex, RwLock};
 
 use crate::crypto::Crypto;
+use crate::SoneError;
+
+/// The address stays out of the message: Last.fm's carries the API key.
+fn request_error(what: &str, e: reqwest::Error) -> SoneError {
+    SoneError::Scrobble(format!("{what} failed: {}", e.without_url()))
+}
 
 // ---------------------------------------------------------------------------
 // Data types
@@ -338,6 +344,12 @@ impl ScrobbleManager {
         if let Some(track) = track_to_scrobble {
             self.dispatch_scrobble(track).await;
         }
+    }
+
+    /// Forget the current track without scrobbling it, so private mode can't
+    /// report it later
+    pub async fn cancel_current(&self) {
+        *self.current_track.lock().await = None;
     }
 
     /// Shutdown: scrobble current if threshold met, persist queue.

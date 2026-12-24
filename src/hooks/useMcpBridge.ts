@@ -26,7 +26,7 @@ import {
   optimisticFollowedArtistsAtom,
 } from "../atoms/favorites";
 import { authTokensAtom } from "../atoms/auth";
-import { getTrackArtistDisplay } from "../utils/itemHelpers";
+import { getTrackArtistDisplay, UNKNOWN_ARTIST } from "../utils/itemHelpers";
 import { usePlaybackActions } from "./usePlaybackActions";
 import { usePlaySource } from "./usePlaySource";
 import {
@@ -50,7 +50,7 @@ import {
   playlistTracksPager,
   type PlayableSource,
 } from "../lib/trackSources";
-import { markPlaylistChanged } from "../components/tv/tvPlaylistEdits";
+import { markPlaylistChanged } from "../lib/playlistEdits";
 import type { Track, Playlist, PlaylistOrFolder } from "../types";
 
 async function playableForSource(
@@ -110,7 +110,11 @@ async function playableForSource(
     } catch {
       // metadata fetch failed — fall back to tracks-only
       return {
-        meta: { type: "artist", id: Number(id), name: "Artist" },
+        meta: {
+          type: "artist",
+          id: Number(id),
+          name: "Artist",
+        },
         loaded: [],
         fetchPage,
         dedupe: true,
@@ -193,7 +197,7 @@ export function useMcpBridge() {
       ? {
           trackId: currentTrack.id ?? null,
           title: currentTrack.title ?? "",
-          artist: getTrackArtistDisplay(currentTrack),
+          artist: getTrackArtistDisplay(currentTrack, UNKNOWN_ARTIST),
           album: currentTrack.album?.title ?? null,
           durationSeconds: currentTrack.duration ?? 0,
           positionSeconds: positionRef.current,
@@ -206,7 +210,7 @@ export function useMcpBridge() {
       .map((t) => ({
         id: t.id,
         title: t.title ?? "",
-        artist: getTrackArtistDisplay(t),
+        artist: getTrackArtistDisplay(t, UNKNOWN_ARTIST),
       }));
 
     invoke("mcp_publish_state", {
@@ -454,6 +458,7 @@ export function useMcpBridge() {
             description: undefined,
           };
           next.set(uuid, {
+            ...existing,
             title: title ?? existing.title,
             description: description ?? existing.description,
           });
