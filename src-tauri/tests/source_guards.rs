@@ -773,6 +773,26 @@ fn every_exclusive_teardown_closes_the_sink_first() {
     );
 }
 
+/// On macOS a Stop gives the exclusive device back on its own thread, and a
+/// track change is a Stop followed at once by a play. If the play does not
+/// wait, the late release takes the device away from the new track.
+#[test]
+fn a_play_waits_for_the_stop_that_releases_the_device() {
+    let body = without_comments(&audio_rs_production_source());
+    assert_eq!(
+        body.matches("hog.take()").count(),
+        body.matches("hog_release = Some(").count(),
+        "a teardown that takes the device along must leave its handle in hog_release"
+    );
+    let wait = body
+        .find("hog_release.take()")
+        .expect("a play must wait for the release");
+    for opens_output in ["take_hog(&mut hog", "make_autoaudiosink()?"] {
+        let open = body.find(opens_output).expect("output is opened here");
+        assert!(wait < open, "wait for the release before `{opens_output}`");
+    }
+}
+
 /// Every fault the ALSA writer reports goes through one helper that stays
 /// silent once the writer is stopping. A stopping writer whose reopen fails
 /// would otherwise toast an error and set `tearing_down` under the next

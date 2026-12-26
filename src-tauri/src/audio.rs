@@ -2585,6 +2585,11 @@ impl AudioPlayer {
             // must not change while that pipeline still plays into it.
             #[cfg(target_os = "macos")]
             let mut normal_teardown: Option<JoinHandle<()>> = None;
+            // A Stop still handing the hogged device back. The next track waits
+            // for it: a release that lands after that track took the device
+            // takes hog mode and the sample rate away from under it.
+            #[cfg(target_os = "macos")]
+            let mut hog_release: Option<JoinHandle<()>> = None;
             let frames_written = Arc::new(AtomicU64::new(0));
             let current_sample_rate = Arc::new(AtomicU32::new(48000));
             let writer_gen = Arc::new(AtomicU64::new(0));
@@ -2807,11 +2812,19 @@ impl AudioPlayer {
                             // Release the hogged device once nothing plays into it.
                             #[cfg(target_os = "macos")]
                             let held = hog.take();
-                            std::thread::spawn(move || {
+                            #[cfg(target_os = "macos")]
+                            let releases_hog = held.is_some();
+                            let teardown = std::thread::spawn(move || {
                                 pipeline.set_state(gst::State::Null).ok();
                                 #[cfg(target_os = "macos")]
                                 drop(held);
                             });
+                            #[cfg(target_os = "macos")]
+                            if releases_hog {
+                                hog_release = Some(teardown);
+                            }
+                            #[cfg(not(target_os = "macos"))]
+                            drop(teardown);
                             *decoded_cell_thread.lock().unwrap() = None;
                             *output_cell_thread.lock().unwrap() = None;
                             Ok(())
@@ -3006,6 +3019,13 @@ impl AudioPlayer {
                             eos.store(false, Ordering::SeqCst);
                             has_uri.store(true, Ordering::SeqCst);
                             frames_written.store(0, Ordering::Relaxed);
+
+                            // Whichever output comes next, it opens only once a
+                            // Stop has finished handing the device back.
+                            #[cfg(target_os = "macos")]
+                            if let Some(release) = hog_release.take() {
+                                let _ = release.join();
+                            }
 
                             // Leaving exclusive output frees the DAC before
                             // anything below can refuse the track.
@@ -3529,7 +3549,7 @@ impl AudioPlayer {
                                 if let Some(dev) = &exclusive_device {
                                     attach_hog_format_probe(
                                         &audioconvert,
-                                        Arc::clone(dev),
+                                        Arc::downgrade(dev),
                                         bit_perfect,
                                         Arc::clone(&output_cell_thread),
                                         Arc::clone(&signal_path),
@@ -5547,10 +5567,13 @@ fn pcm_bits(gst_format: &str) -> u32 {
 /// Without a matching device format: bit-perfect fails the track, like the
 /// ALSA path does; exclusive plays on and the signal path shows the resample
 /// that Core Audio then does.
+///
+/// The probe holds the device weakly. The worker decides when the device goes
+/// back, and a pipeline that outlives its teardown must not delay that.
 #[cfg(target_os = "macos")]
 fn attach_hog_format_probe(
     audioconvert: &gst::Element,
-    dev: Arc<Mutex<crate::coreaudio_output::ExclusiveDevice>>,
+    dev: std::sync::Weak<Mutex<crate::coreaudio_output::ExclusiveDevice>>,
     bit_perfect: bool,
     output_cell: Arc<Mutex<Option<crate::pipeline_probe::PadCaps>>>,
     signal_path: Arc<SignalPathTracker>,
@@ -5567,6 +5590,9 @@ fn attach_hog_format_probe(
             return gst::PadProbeReturn::Ok;
         };
         let Some(fmt) = parse_pcm_format(caps_event.caps()) else {
+            return gst::PadProbeReturn::Ok;
+        };
+        let Some(dev) = dev.upgrade() else {
             return gst::PadProbeReturn::Ok;
         };
         let bits = pcm_bits(&fmt.gst_format);

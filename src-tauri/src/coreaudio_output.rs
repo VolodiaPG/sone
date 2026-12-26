@@ -327,6 +327,10 @@ fn to_physical(desc: &AudioStreamRangedDescription) -> Option<PhysicalFormat> {
 }
 
 /// An output device held in hog mode. Dropping it restores the device.
+///
+/// Never hold the same device twice. Setting the hog mode property toggles it,
+/// whatever value is passed, so the first of two holds to drop frees the device
+/// under the other, and the second takes it again with nobody left to free it.
 pub struct ExclusiveDevice {
     device: AudioObjectID,
     stream: AudioObjectID,
