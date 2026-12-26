@@ -130,7 +130,10 @@ html.tv-mode {
     transform 180ms ease-out,
     box-shadow 180ms ease-out;
 }
-.tv-rail:focus-within {
+/* `:active` too: WebKit on macOS takes focus away from a button that the mouse
+   presses, and the rail would slide off before the release makes it a click. */
+.tv-rail:focus-within,
+.tv-rail:active {
   transform: translateX(0);
   box-shadow: 1rem 0 3rem rgba(0, 0, 0, 0.45);
 }

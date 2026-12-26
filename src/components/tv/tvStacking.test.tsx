@@ -4,6 +4,7 @@ import menuSrc from "./TvMenuHost.tsx?raw";
 import promptSrc from "./TvPrompt.tsx?raw";
 import tvAppSrc from "./TvApp.tsx?raw";
 import hudSrc from "./TvVolumeHud.tsx?raw";
+import tvCss from "./tv.css?raw";
 import TvNativeLayer from "./TvNativeLayer";
 import { renderTv, setupTvTest } from "./tvTestUtils";
 
@@ -48,5 +49,13 @@ it("the volume indicator is a TV overlay drawn last", () => {
   expect(hudSrc).toContain("fixed inset-0 z-[10000] tv-overlay");
   expect(tvAppSrc.search(/<TvPrompt\b/)).toBeLessThan(
     tvAppSrc.search(/<TvVolumeHud\b/),
+  );
+});
+
+// WebKit on macOS does not focus a button that the mouse presses. Shown by
+// focus alone, the rail left the screen mid-press and lost the click.
+it("the rail stays on screen while the mouse presses one of its buttons", () => {
+  expect(tvCss).toMatch(
+    /\.tv-rail:focus-within,\s*\.tv-rail:active \{\s*transform: translateX\(0\)/,
   );
 });
